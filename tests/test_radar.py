@@ -121,7 +121,7 @@ class Shopee(unittest.TestCase):
 
     def test_erro_10000_tenta_forma_mais_simples(self):
         erro = {"errors": [{"message": "error [10000]: System Error", "extensions": {"code": 10000}}]}
-        api = self.respostas(erro, erro, {"data": {"productOfferV2": {"nodes": [{"itemId": 1}]}}})
+        api = self.respostas(erro, erro, erro, {"data": {"productOfferV2": {"nodes": [{"itemId": 1}]}}})
         enviados = []
         original = api.__call__
         estado = {}
@@ -134,20 +134,32 @@ class Shopee(unittest.TestCase):
         self.assertIn("commission", enviados[0])
         self.assertNotIn("commission", enviados[1])
 
-    def test_todas_recusadas_vira_motivo(self):
+    def test_erro_10000_em_tudo_interrompe_com_explicacao(self):
         erro = {"errors": [{"message": "System Error", "extensions": {"code": 10000}}]}
-        api = self.respostas(*([erro] * 8))
+        api = self.respostas(*([erro] * 12))
         args = qt.ler_argumentos(["--loja", "shopee", "--tema", "x"])
-        motivos = qt.Counter()
         with mock.patch.object(qt.time, "sleep"), redirect_stdout(io.StringIO()):
-            qt.coletar_shopee(api, args, motivos, {}, [])
-        self.assertEqual(sum(motivos.values()), 1)
-        self.assertIn("10000", list(motivos)[0])
+            with self.assertRaises(qt.Interromper) as ctx:
+                qt.coletar_shopee(api, args, qt.Counter(), {}, [])
+        self.assertIn("Não é problema da sua senha", str(ctx.exception))
+
+    def test_painel_mostra_teste_da_conexao(self):
+        class Falha:
+            def __call__(self, q):
+                raise qt.ErroInterno("erro interno da Shopee (10000)")
+        with tempfile.TemporaryDirectory() as d:
+            args = qt.ler_argumentos(["--loja", "shopee", "--tema", "x", "--saida", d])
+            with redirect_stdout(io.StringIO()):
+                painel = qt.rodada(Falha(), args)
+            html = painel.read_text(encoding="utf-8")
+        self.assertIn("Nenhuma oferta encontrada", html)
+        self.assertIn("Teste da conexão com a Shopee", html)
+        self.assertEqual(html.count('class="erro">ERRO'), len(qt.SONDAS))
 
     def test_diagnostico(self):
         erro = {"errors": [{"message": "System Error", "extensions": {"code": 10000}}]}
         ok = {"data": {"productOfferV2": {"nodes": [{"itemId": 1}]}}}
-        api = self.respostas(ok, ok, erro, erro, ok, ok)
+        api = self.respostas(ok, ok, erro, erro, erro, ok, ok)
         with mock.patch.object(qt.time, "sleep"), redirect_stdout(io.StringIO()) as out:
             qt.diagnostico(api)
         texto = out.getvalue()
@@ -270,6 +282,27 @@ class Credenciais(unittest.TestCase):
             gravar.assert_not_called()
             api("{x}")
             gravar.assert_called_once_with("18000000001", "x")
+
+    def test_salva_quando_shopee_aceita_mas_falha_por_dentro(self):
+        api = qt.Shopee("18000000001", "x")
+        api.pausa, api.salvar = 0, True
+        corpo = json.dumps({"errors": [{"message": "System Error", "extensions": {"code": 10000}}]}).encode()
+        api.http = mock.Mock(open=lambda req, timeout: Resposta(corpo))
+        with mock.patch.object(qt, "cofre_gravar") as gravar, mock.patch.object(qt.time, "sleep"), \
+             redirect_stdout(io.StringIO()):
+            with self.assertRaises(qt.ErroInterno):
+                api("{x}")
+        gravar.assert_called_once()
+
+    def test_menu_enter_busca_com_temas_salvos(self):
+        with mock.patch("builtins.input", side_effect=["1", "air fryer, cafeteira"]), \
+             redirect_stdout(io.StringIO()):
+            argv = qt.menu()
+        self.assertEqual(argv[:4], ["--loja", "shopee", "--abrir", "--historico"])
+        with mock.patch("builtins.input", side_effect=[""]), redirect_stdout(io.StringIO()):
+            argv2 = qt.menu()
+        self.assertEqual(argv2, argv)
+        self.assertIn("cafeteira", argv2)
 
     def test_dica_quando_senha_salva_foi_trocada(self):
         api = qt.Shopee("18000000001", "x")

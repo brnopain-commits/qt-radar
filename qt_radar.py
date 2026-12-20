@@ -34,7 +34,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 import webbrowser
 
-VERSAO = "2.1"
+VERSAO = "2.2"
 FUSO = timezone(timedelta(hours=-3))
 COLUNAS = ("produto;plataforma;preco;frete;regiao;mediana;concorrente;"
            "vendedor;pagamento;cupom;ja_aplicado;link;condicoes").split(";")
@@ -46,7 +46,7 @@ SHOPEE_API = "https://open-api.affiliate.shopee.com.br/graphql"
 SHOPEE_TEMAS = ("air fryer", "fone bluetooth", "smartwatch", "aspirador robô", "lâmpada inteligente")
 # Campos confirmados em clientes públicos da Open API de afiliados (Brasil).
 SHOPEE_CAMPOS_BASE = ("itemId productName priceMin priceMax priceDiscountRate "
-                      "sales ratingStar shopName offerLink productLink")
+                      "sales ratingStar shopName offerLink productLink imageUrl")
 SHOPEE_CAMPOS = SHOPEE_CAMPOS_BASE + " commissionRate commission"
 # Ordem do productOfferV2. Valores vistos em clientes públicos, não na documentação oficial.
 ORDENS = {"relevancia": 1, "vendidos": 2, "comissao": 5}
@@ -256,6 +256,10 @@ class ErroCampos(SemDados):
     """A API não aceitou a forma da consulta (campos ou parâmetros)."""
 
 
+class ErroInterno(ErroCampos):
+    """Erro 10000 persistente. Pode ser instabilidade ou algo na consulta."""
+
+
 class Shopee(Cliente):
     pausa = 1.0
 
@@ -288,18 +292,12 @@ class Shopee(Cliente):
             except ValueError:
                 raise SemDados("resposta inválida da Shopee")
             erros = lista(objeto(dados).get("errors"))
-            if not erros:
-                if self.salvar:
-                    self.salvar = False
-                    try:
-                        cofre_gravar(self.app_id, self.segredo)
-                        print("  AppID e senha guardados com proteção do Windows. "
-                              "Na próxima vez não será preciso digitar.")
-                    except OSError:
-                        print("  Não foi possível guardar as credenciais; digite de novo na próxima vez.")
-                return objeto(objeto(dados).get("data"))
-            primeiro = objeto(erros[0])
+            primeiro = objeto(erros[0]) if erros else {}
             cod = str(objeto(primeiro.get("extensions")).get("code") or "")
+            if self.salvar and cod not in SHOPEE_ACESSO:
+                self.guardar()  # a Shopee não recusou as credenciais
+            if not erros:
+                return objeto(objeto(dados).get("data"))
             msg = texto(primeiro.get("message"))[:160]
             if cod == "10030" or "rate limit" in msg.lower():
                 self.limite(tentativa)
@@ -309,13 +307,24 @@ class Shopee(Cliente):
                         if self.origem == "salvo" else "")
                 raise Parar(f"A Shopee recusou o acesso (código {cod}). Confira AppID e senha "
                             "e o relógio do computador." + dica)
-            if cod == "10000" and tentativa == 0:
-                time.sleep(3)  # erro interno da Shopee: tenta mais uma vez
+            if cod == "10000" and tentativa < 2:
+                time.sleep((3, 8)[tentativa])  # erro interno da Shopee: costuma passar
                 continue
-            if cod in ("10000", "10010") or "cannot query field" in msg.lower():
+            if cod == "10000":
+                raise ErroInterno("erro interno da Shopee (10000)")
+            if cod in ("10010", "11001") or "cannot query field" in msg.lower():
                 raise ErroCampos(f"consulta recusada ({cod or 'sem código'}): {msg}")
             raise SemDados(f"Shopee {cod or 'erro'}: {msg}")
         raise Interromper("Limite de consultas da Shopee. Tente mais tarde.")
+
+    def guardar(self):
+        self.salvar = False
+        try:
+            cofre_gravar(self.app_id, self.segredo)
+            print("  AppID e senha guardados com proteção do Windows. "
+                  "Na próxima vez não será preciso digitar.")
+        except OSError:
+            print("  Não foi possível guardar as credenciais; digite de novo na próxima vez.")
 
 
 # ------------------------------------------------------------ Mercado Livre
@@ -494,6 +503,9 @@ def shopee_nodes(api, opcoes, estado):
         if i != inicio:
             estado["variante"] = i
         return [objeto(n) for n in lista(objeto(dados.get("productOfferV2")).get("nodes"))]
+    if isinstance(ultimo, ErroInterno) and not estado.get("funcionou"):
+        raise Interromper("A Shopee respondeu com erro interno (código 10000) em todas as "
+                          "tentativas. Não é problema da sua senha. Tente de novo em alguns minutos.")
     raise ultimo or SemDados("consulta recusada")
 
 
@@ -534,7 +546,8 @@ def shopee_avaliar(n, args):
     if ganho is None and pct is not None:
         ganho = int((Decimal(preco) * pct / 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))
     x = novo_produto(id=iid, chave="shopee:" + iid, nome=nome, link=link,
-                     loja=texto(n.get("shopName")) or "Loja Shopee", preco=preco, afiliado=True)
+                     loja=texto(n.get("shopName")) or "Loja Shopee", preco=preco, afiliado=True,
+                     img=n.get("imageUrl"))
     x.update(variantes=bool(teto and teto > preco),
              desconto=desconto if desconto is not None and 0 < desconto < 100 else None,
              comissao=pct, ganho=ganho, vendas=vendas, nota=nota)
@@ -556,6 +569,7 @@ def coletar_shopee(api, args, motivos, cache, produtos):
         except SemDados as e:
             motivos["busca / " + str(e)] += 1
             continue
+        estado["funcionou"] = True
         print(f"  {texto(rotulo)}: {len(nodes)} produtos", flush=True)
         for n in nodes:
             iid = numero(n.get("itemId"))
@@ -667,61 +681,207 @@ def csv_painel(produtos, demo, plataforma):
 
 
 def pct_txt(n):
-    return "—" if n is None else f"{n:.2f}%".replace(".", ",")
+    return "" if n is None else f"{n:.0f}%" if n == int(n) else f"{n:.2f}%".replace(".", ",")
 
 
-def pagina(produtos, hora, args, motivos, plataforma, parcial):
-    linhas = []
-    for x in produtos:
-        nome = escape(x["nome"])
-        if not args.demo:
-            nome = ('<a target="_blank" rel="noopener noreferrer" href="'
-                    + escape(x["link"]) + '">' + nome + "</a>")
-        extra = []
-        if x["variantes"]:
-            extra.append("preço a partir de (varia por opção)")
-        if x["nota"] is not None:
-            extra.append(f"nota {x['nota']:.1f}".replace(".", ","))
-        if x["vendas"] is not None:
-            extra.append(f"{x['vendas']} vendidos")
-        detalhe = escape(" · ".join([x["loja"], x["id"]] + extra))
-        ganho = "—" if x["ganho"] is None else "R$ " + reais(x["ganho"])
-        if x["comissao"] is not None:
-            ganho += f"<small>{pct_txt(x['comissao'])}</small>"
-        base = "—" if x["base"] is None else "R$ " + reais(x["base"])
-        linhas.append(f"<tr><td>{nome}<small>{detalhe}</small></td><td>R$ {reais(x['preco'])}</td>"
-                      f"<td>{base}</td><td>{pct_txt(x['queda'])}</td><td>{pct_txt(x['desconto'])}</td>"
-                      f"<td>{ganho}</td><td><b>{escape(triagem(x, args))}</b></td></tr>")
-    excluidos = " · ".join(escape(k) + ": " + str(n) for k, n in motivos.items()) or "Nenhuma"
-    refresh = '<meta http-equiv="refresh" content="60">' if args.intervalo else ""
-    rotulo = ("SIMULAÇÃO • DADOS FICTÍCIOS" if args.demo else plataforma.upper() + " • REVISÃO MANUAL")
-    aviso = ('<p class="alerta">Rodada interrompida antes do fim. A lista está incompleta.</p>'
-             if parcial else "")
+def imagem_ok(v):
+    try:
+        u = urlsplit(str(v or ""))
+        host = (u.hostname or "").lower()
+        if u.scheme == "https" and not u.port and (
+                host.endswith(".susercontent.com") or host.endswith(".shopee.com.br")
+                or host.endswith(".shopeemobile.com") or host.endswith(".mlstatic.com")):
+            return str(v)
+    except ValueError:
+        pass
+    return ""
+
+
+def json_html(dados):
+    """JSON seguro para ir dentro de <script>."""
+    return (json.dumps(dados, ensure_ascii=False).replace("<", "\\u003c")
+            .replace(">", "\\u003e").replace("&", "\\u0026"))
+
+
+PAINEL_CSS = """
+:root{--cor:#ee4d2d;--cor2:#ff7337;--tinta:#1d2433;--suave:#667085;--fundo:#f5f6fa;--linha:#e7e9f0;
+--verde:#0f9d58;--azul:#3559e0;--ambar:#b7791f}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;font:15px/1.45 "Segoe UI",system-ui,sans-serif;color:var(--tinta);background:var(--fundo)}
+header{background:linear-gradient(120deg,var(--cor),var(--cor2));color:#fff;padding:22px 28px 70px}
+.topo{max-width:1240px;margin:auto;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;align-items:flex-end}
+.marca{font-weight:700;letter-spacing:.04em;opacity:.9;font-size:13px}h1{margin:4px 0 0;font-size:26px}
+.quando{opacity:.92;font-size:14px}main{max-width:1240px;margin:-52px auto 40px;padding:0 20px}
+.numeros{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+.num{background:#fff;border-radius:14px;padding:14px 16px;box-shadow:0 2px 10px #1d243314}
+.num b{display:block;font-size:24px}.num span{color:var(--suave);font-size:13px}
+.barra{position:sticky;top:0;z-index:5;background:var(--fundo);padding:14px 0;display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.chip{border:1px solid var(--linha);background:#fff;border-radius:99px;padding:7px 14px;cursor:pointer;font:inherit;color:var(--tinta)}
+.chip.ativo{background:var(--tinta);color:#fff;border-color:var(--tinta)}
+.barra input,.barra select{border:1px solid var(--linha);border-radius:10px;padding:8px 12px;font:inherit;background:#fff}
+.barra input{flex:1;min-width:180px}
+.grade{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:16px}
+.card{background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 2px 10px #1d243312;display:flex;flex-direction:column}
+.foto{position:relative;aspect-ratio:1/1;background:#f0f1f5;display:flex;align-items:center;justify-content:center;font-size:44px;color:#c3c8d4}
+.foto img{width:100%;height:100%;object-fit:cover}
+.selo{position:absolute;top:10px;left:10px;border-radius:99px;padding:4px 10px;font-size:12px;font-weight:700;color:#fff}
+.s-Priorizar{background:var(--verde)}.s-Conferir{background:var(--ambar)}.s-Observar{background:var(--azul)}.s-Sem{background:#8a93a6}
+.desc{position:absolute;top:10px;right:10px;background:#fff;color:var(--cor);border-radius:8px;padding:3px 8px;font-weight:700;font-size:13px}
+.corpo{padding:14px;display:flex;flex-direction:column;gap:6px;flex:1}
+.nome{font-weight:600;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:42px}
+.loja{color:var(--suave);font-size:13px}.preco{font-size:22px;font-weight:700}
+.preco small{font-size:13px;color:var(--suave);font-weight:400;margin-left:6px}
+.linha{display:flex;gap:8px;flex-wrap:wrap;font-size:13px;color:var(--suave)}
+.tag{background:#f2f4f8;border-radius:7px;padding:2px 8px}.tag.queda{background:#e6f6ee;color:var(--verde);font-weight:600}
+.tag.ganho{background:#fff1ec;color:var(--cor);font-weight:600}
+.acoes{display:flex;gap:8px;margin-top:auto;padding-top:8px}
+.acoes a,.acoes button{flex:1;text-align:center;border-radius:10px;padding:9px;font:inherit;font-weight:600;cursor:pointer;text-decoration:none}
+.acoes a{border:1px solid var(--linha);color:var(--tinta);background:#fff;display:flex;align-items:center;justify-content:center}
+.acoes button{border:0;background:var(--cor);color:#fff}.acoes button:disabled{background:#c9ced9;cursor:default}
+.aviso{background:#fff;border-left:5px solid var(--ambar);border-radius:12px;padding:16px 18px;margin:16px 0;box-shadow:0 2px 10px #1d243310}
+.aviso h2{margin:0 0 6px;font-size:17px}.aviso ul{margin:8px 0 0;padding-left:20px}
+.ok{color:var(--verde);font-weight:600}.erro{color:#c0392b;font-weight:600}
+.vazio{grid-column:1/-1;text-align:center;color:var(--suave);padding:40px}
+details{margin-top:24px;color:var(--suave);font-size:13px}footer{color:var(--suave);font-size:13px;margin-top:18px}
+.toast{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:var(--tinta);color:#fff;padding:10px 18px;border-radius:99px;opacity:0;transition:.25s;pointer-events:none}
+.toast.on{opacity:1}
+"""
+
+PAINEL_JS = r"""
+const D = JSON.parse(document.getElementById('dados').textContent);
+const $ = (t, c, txt) => { const e = document.createElement(t); if (c) e.className = c; if (txt != null) e.textContent = txt; return e; };
+let filtro = 'Todos', busca = '', ordem = 'padrao';
+function mensagem(x) {
+  const l = ['🔥 ' + x.nome, '💰 ' + x.preco_txt + (x.base_txt ? '  (costuma sair ' + x.base_txt + ')' : '')];
+  const extra = [x.nota_txt ? '⭐ ' + x.nota_txt : '', x.vendas ? x.vendas + ' vendidos' : ''].filter(Boolean).join(' · ');
+  if (extra) l.push(extra);
+  l.push('🛒 ' + x.link, '', 'Link de afiliado. Preço sujeito a alteração.');
+  return l.join('\n');
+}
+function avisar(t) { const e = document.getElementById('toast'); e.textContent = t; e.classList.add('on'); setTimeout(() => e.classList.remove('on'), 1800); }
+async function copiar(txt) {
+  try { await navigator.clipboard.writeText(txt); }
+  catch (e) { const a = $('textarea'); a.value = txt; document.body.append(a); a.select(); document.execCommand('copy'); a.remove(); }
+  avisar('Mensagem copiada. Cole no WhatsApp.');
+}
+function card(x) {
+  const c = $('article', 'card'), f = $('div', 'foto');
+  if (x.img) { const i = $('img'); i.src = x.img; i.alt = ''; i.loading = 'lazy'; i.referrerPolicy = 'no-referrer'; i.onerror = () => i.remove(); f.append(i); }
+  else f.append('🛍️');
+  f.append($('span', 'selo s-' + x.triagem.split(' ')[0], x.triagem));
+  if (x.desconto_txt) f.append($('span', 'desc', '-' + x.desconto_txt));
+  const b = $('div', 'corpo');
+  b.append($('div', 'nome', x.nome), $('div', 'loja', x.loja));
+  const p = $('div', 'preco', x.preco_txt); if (x.variantes) p.append($('small', null, 'a partir de')); b.append(p);
+  const l = $('div', 'linha');
+  if (x.queda_txt) l.append($('span', 'tag queda', '▼ ' + x.queda_txt + ' vs ' + x.base_txt));
+  if (x.ganho_txt) l.append($('span', 'tag ganho', 'Você ganha ' + x.ganho_txt + (x.comissao_txt ? ' (' + x.comissao_txt + ')' : '')));
+  if (x.nota_txt) l.append($('span', 'tag', '⭐ ' + x.nota_txt));
+  if (x.vendas) l.append($('span', 'tag', x.vendas + ' vendidos'));
+  b.append(l);
+  const a = $('div', 'acoes');
+  if (x.link) { const k = $('a', null, 'Abrir'); k.href = x.link; k.target = '_blank'; k.rel = 'noopener noreferrer'; a.append(k); }
+  const btn = $('button', null, 'Copiar mensagem'); btn.disabled = !x.link;
+  btn.title = x.link ? 'Texto pronto para WhatsApp, com aviso de link de afiliado' : 'Sem link nesta demonstração';
+  btn.onclick = () => copiar(mensagem(x)); a.append(btn); b.append(a);
+  c.append(f, b); return c;
+}
+const ORD = {
+  padrao: (a, b) => a.pos - b.pos,
+  queda: (a, b) => (b.queda ?? -1e9) - (a.queda ?? -1e9),
+  ganho: (a, b) => (b.ganho ?? -1) - (a.ganho ?? -1),
+  desconto: (a, b) => (b.desconto ?? -1) - (a.desconto ?? -1),
+  preco: (a, b) => a.preco - b.preco,
+  vendas: (a, b) => (b.vendas ?? 0) - (a.vendas ?? 0)
+};
+function desenhar() {
+  const g = document.getElementById('grade'); g.replaceChildren();
+  const lista = D.itens.filter(x => (filtro === 'Todos' || x.triagem === filtro) &&
+    (!busca || (x.nome + ' ' + x.loja).toLowerCase().includes(busca))).sort(ORD[ordem]);
+  lista.forEach(x => g.append(card(x)));
+  if (!lista.length) g.append($('div', 'vazio', D.itens.length ? 'Nada com esse filtro.' : 'Nenhuma oferta nesta rodada.'));
+}
+function iniciar() {
+  const ch = document.getElementById('chips');
+  ['Todos', 'Priorizar', 'Conferir desconto', 'Observar', 'Sem base'].forEach(n => {
+    const q = n === 'Todos' ? D.itens.length : D.itens.filter(x => x.triagem === n).length;
+    if (n !== 'Todos' && !q) return;
+    const b = $('button', 'chip' + (n === filtro ? ' ativo' : ''), n + ' · ' + q);
+    b.onclick = () => { filtro = n; ch.querySelectorAll('.chip').forEach(e => e.classList.remove('ativo')); b.classList.add('ativo'); desenhar(); };
+    ch.append(b);
+  });
+  document.getElementById('busca').oninput = e => { busca = e.target.value.trim().toLowerCase(); desenhar(); };
+  document.getElementById('ordem').onchange = e => { ordem = e.target.value; desenhar(); };
+  desenhar();
+}
+iniciar();
+"""
+
+
+def item_painel(x, args, pos):
+    return {
+        "pos": pos, "id": x["id"], "nome": x["nome"], "loja": x["loja"],
+        "link": "" if args.demo else x["link"], "img": "" if args.demo else imagem_ok(x.get("img")),
+        "preco": x["preco"], "preco_txt": "R$ " + reais(x["preco"]), "variantes": x["variantes"],
+        "base_txt": "" if x["base"] is None else "R$ " + reais(x["base"]),
+        "queda": None if x["queda"] is None else float(x["queda"]), "queda_txt": pct_txt(x["queda"]),
+        "desconto": None if x["desconto"] is None else float(x["desconto"]),
+        "desconto_txt": pct_txt(x["desconto"]),
+        "ganho": x["ganho"], "ganho_txt": "" if x["ganho"] is None else "R$ " + reais(x["ganho"]),
+        "comissao_txt": pct_txt(x["comissao"]),
+        "nota_txt": "" if x["nota"] is None else f"{x['nota']:.1f}".replace(".", ","),
+        "vendas": x["vendas"], "triagem": triagem(x, args)}
+
+
+def pagina(produtos, hora, args, motivos, plataforma, parcial, diag=()):
+    itens = [item_painel(x, args, i) for i, x in enumerate(produtos)]
+    ganhos = [x["ganho"] for x in produtos if x["ganho"]]
+    prior = sum(1 for i in itens if i["triagem"] == "Priorizar")
+    numeros = [(str(len(itens)), "ofertas para revisar"), (str(prior), "com queda real de preço"),
+               ("R$ " + reais(max(ganhos)) if ganhos else "—", "maior comissão estimada"),
+               (str(sum(n for k, n in motivos.items() if k.startswith(("produtos /", "anúncios /")))),
+                "descartadas pelos filtros")]
+    num_html = "".join(f'<div class="num"><b>{escape(a)}</b><span>{escape(b)}</span></div>'
+                       for a, b in numeros)
+    avisos = ""
+    if parcial or (not itens and motivos):
+        motivo_txt = "".join(f"<li>{escape(k.split(' / ', 1)[-1])}{f' ({n}x)' if n > 1 else ''}</li>"
+                             for k, n in motivos.items())
+        avisos += ('<div class="aviso"><h2>' + ("Busca incompleta" if itens else "Nenhuma oferta encontrada")
+                   + "</h2>O que aconteceu:<ul>" + motivo_txt + "</ul></div>")
+    if diag:
+        linhas = "".join(f'<li><span class="{"ok" if ok else "erro"}">{"OK" if ok else "ERRO"}</span> '
+                         f"{escape(n)}: {escape(d)}</li>" for n, ok, d in diag)
+        avisos += ('<div class="aviso"><h2>Teste da conexão com a Shopee</h2>'
+                   "Se tudo deu ERRO com código 10000, a Shopee está instável ou a sua liberação da API "
+                   "ainda não terminou. Tente em alguns minutos e confira no painel de afiliados > Open API "
+                   "se o app está ativo.<ul>" + linhas + "</ul></div>")
     if plataforma == "Shopee":
-        nota_link = ("Os links da Shopee já são o seu link de afiliado (offerLink). O desconto é o "
-                     "anunciado pela loja e pode partir de um preço inflado: confirme no histórico.")
+        nota_link = ("Os links da Shopee já são o seu link de afiliado. O desconto é o anunciado pela loja e "
+                     "pode partir de um preço inflado.")
+        cores = ""
     else:
         nota_link = "Os links do Mercado Livre não são de afiliado: gere o seu antes de divulgar."
-    return ("""<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QT Radar | """ + escape(plataforma) + "</title>" + refresh + """<style>
-body{font:16px/1.5 system-ui;color:#15243b;background:#f2f5fa;margin:4% auto;padding:0 4%;max-width:1200px}
-header{border-radius:15px;background:#141b34;color:white;padding:23px}h1{margin:5px 0}strong{color:#75f3c2}
-section{overflow:auto;border-radius:14px}table{width:100%;border-collapse:collapse;background:white;min-width:820px}
-td,th{text-align:left;border-bottom:1px solid #e2e8f1;padding:13px;vertical-align:top}td:first-child{width:40%}
-th{background:#e4e9f6}a{color:#4034b4;font-weight:600}small{display:block;color:#51647e;margin-top:4px}
-b{color:#01634d}.alerta{background:#fff1d6;border-radius:10px;padding:12px}
-</style></head><body><header><strong>""" + rotulo + f"""</strong>
-<h1>QT Radar · {len(produtos)} candidatos</h1>Consulta de {hora} (Brasília). Confira a data antes de usar.</header>
-{aviso}<p>Preço sem frete ou cupom. A queda compara com a mediana das mínimas de pelo menos 7 dias
-anteriores nos últimos 30 (só com o histórico ligado). Priorizar a partir de {args.queda}% de queda.
-Nenhuma oferta está aprovada.</p>
-<section><table><thead><tr><th>Produto e loja</th><th>Preço</th><th>Mediana</th><th>Queda</th>
-<th>Desconto anunciado</th><th>Comissão estimada</th><th>Triagem</th></tr></thead>
-<tbody>{''.join(linhas)}</tbody></table></section>
-<p>Exclusões ou consultas incompletas<br>{excluidos}</p>
-<p>{escape(nota_link)} Confira produto, loja, preço entregue e cupom no carrinho, e inclua a menção
-de link de afiliado ao divulgar.</p></body></html>""")
+        cores = ":root{--cor:#2d3277;--cor2:#3483fa}"
+    titulo = ("Demonstração" if args.demo else plataforma) + f" · {len(itens)} ofertas"
+    refresh = '<meta http-equiv="refresh" content="60">' if args.intervalo else ""
+    return f"""<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">{refresh}
+<title>QT Radar | {escape(titulo)}</title><style>{PAINEL_CSS}{cores}</style></head><body>
+<header><div class="topo"><div><div class="marca">QT RADAR {VERSAO}{' · DADOS FICTÍCIOS' if args.demo else ''}</div>
+<h1>{escape(titulo)}</h1></div><div class="quando">Consulta de {escape(hora)} (Brasília)</div></div></header>
+<main><section class="numeros">{num_html}</section>{avisos}
+<div class="barra"{' hidden' if not itens else ''}><div id="chips" style="display:flex;gap:8px;flex-wrap:wrap"></div>
+<input id="busca" type="search" placeholder="Buscar produto ou loja">
+<select id="ordem"><option value="padrao">Ordem sugerida</option><option value="queda">Maior queda</option>
+<option value="ganho">Maior comissão</option><option value="desconto">Maior desconto</option>
+<option value="preco">Menor preço</option><option value="vendas">Mais vendidos</option></select></div>
+<section id="grade" class="grade"></section>
+<footer>{escape(nota_link)} Antes de divulgar, confira o preço final com frete e cupom no carrinho.
+A mensagem copiada já traz o aviso de link de afiliado. "Priorizar" exige 7 dias de histórico
+(queda de {args.queda}% ou mais sobre a mediana).</footer></main>
+<div id="toast" class="toast"></div>
+<script type="application/json" id="dados">{json_html({"itens": itens})}</script>
+<script>{PAINEL_JS}</script></body></html>"""
 
 
 # ------------------------------------------------------------------ rodada
@@ -745,6 +905,10 @@ def rodada(api, args):
         parcial = True
         motivos["interrompido / " + str(e)] += 1
         print("  " + str(e))
+    diag = []
+    if shopee and not args.demo and not produtos and callable(api):
+        print("  Nada encontrado. Testando a conexão por partes...", flush=True)
+        diag = diagnostico(api, mostrar=False)
     demo_base = {"MLB300": 33900, "MLB301": 29900, "9001": 25990, "9002": 9290}
     for x in produtos:
         if args.demo:
@@ -767,7 +931,7 @@ def rodada(api, args):
                 raise Parar("Exportação inválida.")
             gravar(pasta / (nome + ".csv"), conteudo)
         painel = pasta / "Radar.html"
-        gravar(painel, pagina(produtos, hora, args, motivos, plataforma, parcial))
+        gravar(painel, pagina(produtos, hora, args, motivos, plataforma, parcial, diag))
         if usar_hist:
             gravar(caminho, json.dumps(hist, ensure_ascii=False))
     except PermissionError as e:
@@ -797,21 +961,26 @@ SONDAS = [
 ]
 
 
-def diagnostico(api):
+def diagnostico(api, mostrar=True):
+    """Testa a consulta em partes. Devolve [(nome, ok, detalhe)]."""
+    resultado = []
     agora = datetime.now(timezone.utc)
-    print(f"\nDiagnóstico da Shopee | relógio do computador: {agora:%d/%m/%Y %H:%M:%S} UTC")
-    print("Compare com o horário real. Diferença de minutos causa recusa.\n")
+    if mostrar:
+        print(f"\nDiagnóstico da Shopee | relógio do computador: {agora:%d/%m/%Y %H:%M:%S} UTC\n")
     for nome, query in SONDAS:
         try:
             dados = api(query)
             n = len(lista(objeto(dados.get("productOfferV2")).get("nodes")))
-            print(f"  OK    {nome}: {n} item(ns)")
+            resultado.append((nome, True, f"{n} item(ns)"))
         except Parar as e:
-            print(f"  ERRO  {nome}: {e}")
-            return
+            resultado.append((nome, False, str(e)))
+            break
         except (SemDados, Interromper) as e:
-            print(f"  ERRO  {nome}: {e}")
-    print("\nMande um print desta tela (o AppID pode aparecer; a senha não aparece).")
+            resultado.append((nome, False, str(e)))
+        if mostrar:
+            n, ok, det = resultado[-1]
+            print(f"  {'OK  ' if ok else 'ERRO'}  {n}: {det}", flush=True)
+    return resultado
 
 
 def verificar_demo(produtos, destaques, shopee):
@@ -1026,40 +1195,72 @@ def criar_api(args):
     return MercadoLivre(token)
 
 
+def caminho_prefs():
+    c = caminho_cofre()
+    return c.with_name("preferencias.json") if c else pasta_base() / "Resultados_QT" / "preferencias.json"
+
+
+def ler_prefs():
+    try:
+        d = json.loads(caminho_prefs().read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def gravar_prefs(**k):
+    d = ler_prefs()
+    d.update(k)
+    try:
+        caminho_prefs().parent.mkdir(parents=True, exist_ok=True)
+        caminho_prefs().write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def perguntar_temas(padrao):
+    print("\nDigite os temas separados por vírgula (Enter mantém: " + ", ".join(padrao) + ")")
+    return [texto(t)[:60] for t in input("Temas: ").split(",") if texto(t)][:10] or list(padrao)
+
+
 def menu():
-    """Perguntas simples para quem abre o .exe com dois cliques."""
-    print(f"QT Radar {VERSAO} | caçador de ofertas (somente leitura)\n")
-    print("  1) Teste com dados fictícios - Shopee")
-    print("  2) Teste com dados fictícios - Mercado Livre")
-    print("  3) Buscar ofertas na Shopee")
-    print("  4) Buscar ofertas no Mercado Livre")
+    """Poucas perguntas: Enter já busca na Shopee com os temas de sempre."""
+    prefs = ler_prefs()
+    temas = [texto(t) for t in lista(prefs.get("temas_shopee")) if texto(t)] or list(SHOPEE_TEMAS)
+    print(f"QT Radar {VERSAO} | caçador de ofertas\n")
+    print("  Enter) Buscar na Shopee: " + ", ".join(temas))
+    print("  1) Mudar os temas e buscar na Shopee")
+    print("  2) Buscar no Mercado Livre")
+    print("  3) Ver demonstração (dados fictícios)")
+    print("  4) Testar a conexão com a Shopee")
     if cofre_disponivel():
-        print("  5) Apagar o AppID e a senha da Shopee salvos neste computador")
-    print("  6) Diagnóstico da conexão com a Shopee")
+        print("  5) Apagar o AppID e a senha salvos")
     print("  0) Sair\n")
     escolha = input("Escolha e tecle Enter: ").strip()
-    if escolha == "6":
-        return ["--loja", "shopee", "--diagnostico"]
+    if escolha == "0":
+        return None
     if escolha == "5":
         print("Credenciais apagadas." if cofre_apagar() else "Não havia credenciais salvas.")
         return None
-    if escolha == "1":
+    if escolha == "3":
         return ["--demo", "--loja", "shopee", "--abrir"]
+    if escolha == "4":
+        return ["--loja", "shopee", "--diagnostico"]
     if escolha == "2":
-        return ["--demo", "--loja", "mercadolivre", "--abrir"]
-    if escolha not in ("3", "4"):
+        temas_ml = [texto(t) for t in lista(prefs.get("temas_ml")) if texto(t)] or list(ML_TEMAS)
+        temas_ml = perguntar_temas(temas_ml)
+        gravar_prefs(temas_ml=temas_ml)
+        hist = input("Guardar histórico de preços por 30 dias? (s/N): ").strip().lower()
+        argv = ["--loja", "mercadolivre", "--abrir"] + (["--historico"] if hist.startswith("s") else [])
+        return argv + [a for t in temas_ml for a in ("--tema", t)]
+    if escolha == "1":
+        temas = perguntar_temas(temas)
+        gravar_prefs(temas_shopee=temas)
+    elif escolha:
+        print("Opção não reconhecida.")
         return None
-    loja = "shopee" if escolha == "3" else "mercadolivre"
-    padrao = SHOPEE_TEMAS if loja == "shopee" else ML_TEMAS
-    print("\nTemas separados por vírgula. Enter usa: " + ", ".join(padrao))
-    temas = [t.strip() for t in input("Temas: ").split(",") if t.strip()] or list(padrao)
-    hist = input("Guardar histórico de preços por 30 dias para medir quedas? (s/N): ").strip().lower()
-    argv = ["--loja", loja, "--abrir"]
-    for t in temas:
-        argv += ["--tema", t]
-    if hist.startswith("s"):
-        argv.append("--historico")
-    return argv
+    print("\nBuscando... se a Shopee estiver instável, pode levar cerca de 1 minuto.")
+    return ["--loja", "shopee", "--abrir", "--historico"] + [a for t in temas for a in ("--tema", t)]
 
 
 def configurar_saida():
@@ -1074,6 +1275,8 @@ def executar(argv):
     args = ler_argumentos(argv)
     if args.diagnostico and args.loja == "shopee" and not args.demo:
         diagnostico(criar_api(args))
+        print(f"\nRelógio do computador (UTC): {datetime.now(timezone.utc):%H:%M:%S}. "
+              "Se estiver errado, acerte a hora do Windows.")
         return
     api = criar_api(args)
     while True:

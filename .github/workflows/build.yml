@@ -55,5 +55,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $hash = Get-Content dist\SHA256.txt
-          $tag = "v2.1.${{ github.run_number }}"
-          gh release create $tag dist\QT_Radar.exe --title "QT Radar 2.1 (build ${{ github.run_number }})" --notes "Baixe o QT_Radar.exe e abra com dois cliques. SHA256: $hash. Instruções no README."
+          $tag = "v2.2.${{ github.run_number }}"
+          gh release create $tag dist\QT_Radar.exe --title "QT Radar 2.2 (build ${{ github.run_number }})" --notes "Baixe o QT_Radar.exe e abra com dois cliques. SHA256: $hash. Instruções no README."
