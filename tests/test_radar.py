@@ -71,7 +71,7 @@ class Demo(unittest.TestCase):
         self.assertTrue(bruto.startswith("\ufeff".encode("utf-8")))
         linhas = bruto.decode("utf-8-sig").split("\r\n")[:-1]
         self.assertEqual(len(linhas), 4)
-        self.assertTrue(all(len(l.split(";")) == 13 for l in linhas))
+        self.assertTrue(all(len(linha.split(";")) == 13 for linha in linhas))
         self.assertEqual(list(self.saida.rglob(".tmp_*")), [])
 
 
@@ -138,9 +138,9 @@ class Shopee(unittest.TestCase):
         erro = {"errors": [{"message": "System Error", "extensions": {"code": 10000}}]}
         api = self.respostas(*([erro] * 12))
         args = qt.ler_argumentos(["--loja", "shopee", "--tema", "x"])
-        with mock.patch.object(qt.time, "sleep"), redirect_stdout(io.StringIO()):
-            with self.assertRaises(qt.Interromper) as ctx:
-                qt.coletar_shopee(api, args, qt.Counter(), {}, [])
+        with mock.patch.object(qt.time, "sleep"), redirect_stdout(io.StringIO()), \
+             self.assertRaises(qt.Interromper) as ctx:
+            qt.coletar_shopee(api, args, qt.Counter(), {}, [])
         self.assertIn("Não é problema da sua senha", str(ctx.exception))
 
     def test_painel_mostra_teste_da_conexao(self):
@@ -263,7 +263,8 @@ class Credenciais(unittest.TestCase):
             qt.ler_com_asteriscos("", lambda: "\x03", lambda t: None)
 
     def test_cofre_ida_e_volta(self):
-        inverter = lambda b: b[::-1]
+        def inverter(b):
+            return b[::-1]
         caminho = qt.cofre_gravar("18000000001", "SEGREDO", proteger=inverter)
         self.assertNotIn(b"SEGREDO", caminho.read_bytes())
         self.assertEqual(qt.cofre_ler(desproteger=inverter), ("18000000001", "SEGREDO"))
@@ -289,9 +290,8 @@ class Credenciais(unittest.TestCase):
         corpo = json.dumps({"errors": [{"message": "System Error", "extensions": {"code": 10000}}]}).encode()
         api.http = mock.Mock(open=lambda req, timeout: Resposta(corpo))
         with mock.patch.object(qt, "cofre_gravar") as gravar, mock.patch.object(qt.time, "sleep"), \
-             redirect_stdout(io.StringIO()):
-            with self.assertRaises(qt.ErroInterno):
-                api("{x}")
+             redirect_stdout(io.StringIO()), self.assertRaises(qt.ErroInterno):
+            api("{x}")
         gravar.assert_called_once()
 
     def test_menu_enter_busca_com_temas_salvos(self):
@@ -322,3 +322,71 @@ class Credenciais(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Integracao(unittest.TestCase):
+    """Painel do dia, modo automático e selo de oferta real dentro da rodada."""
+
+    def test_acumula_ofertas_do_dia_e_marca_novas(self):
+        from datetime import datetime
+        with tempfile.TemporaryDirectory() as d:
+            arq = Path(d) / "ofertas_hoje.json"
+            manha = datetime(2026, 12, 20, 9, 0, tzinfo=qt.FUSO)
+            itens, novas = qt.acumular_do_dia(arq, [{"id": "1", "pos": 0}, {"id": "2", "pos": 1}], manha)
+            self.assertEqual(novas, 2)
+            tarde = datetime(2026, 12, 20, 13, 0, tzinfo=qt.FUSO)
+            itens, novas = qt.acumular_do_dia(arq, [{"id": "2", "pos": 0}, {"id": "3", "pos": 1}], tarde)
+            self.assertEqual(novas, 1)
+            self.assertEqual([i["id"] for i in itens], ["2", "3", "1"])  # vistos agora primeiro
+            self.assertTrue(next(i for i in itens if i["id"] == "3")["nova"])
+            self.assertEqual(next(i for i in itens if i["id"] == "2")["primeira"], "2026-12-20T09:00-03:00")
+            noite = datetime(2026, 12, 20, 23, 30, tzinfo=qt.FUSO)  # o item 1 sumiu há mais de 10 h
+            itens, _ = qt.acumular_do_dia(arq, [{"id": "2", "pos": 0}], noite)
+            self.assertNotIn("1", [i["id"] for i in itens])
+            amanha = datetime(2026, 12, 21, 9, 0, tzinfo=qt.FUSO)  # novo dia recomeça
+            itens, novas = qt.acumular_do_dia(arq, [{"id": "2", "pos": 0}], amanha)
+            self.assertEqual((len(itens), novas), (1, 1))
+
+    def test_verificacao_com_erro_nao_derruba(self):
+        with mock.patch.object(qt.verificacao, "avaliar", side_effect=RuntimeError("x")):
+            self.assertEqual(qt.verificar({"id": "1"}, {}, date(2026, 12, 20), "x")["nivel"], "provavel")
+
+    def test_demo_tem_selo_e_suspeita_fica_fora_do_csv(self):
+        with tempfile.TemporaryDirectory() as d:
+            args = qt.ler_argumentos(["--demo", "--saida", d])
+            with redirect_stdout(io.StringIO()):
+                painel = qt.rodada(qt.criar_api(args), args)
+            html = painel.read_text(encoding="utf-8")
+            self.assertIn('"nivel": "verificada"', html)
+            self.assertEqual(args.resumo["suspeitas"], 0)
+            self.assertIsNotNone(args.resumo["painel"])
+
+    def test_auto_avisa_so_com_verificada_nova(self):
+        args = qt.ler_argumentos(["--loja", "shopee", "--auto"])
+        resumos = [{"total": 3, "priorizar": 1, "novas_verificadas": 2, "novas": 2, "plataforma": "Shopee"},
+                   {"total": 3, "priorizar": 0, "novas_verificadas": 0, "novas": 3, "plataforma": "Shopee"}]
+        for resumo, avisos in zip(resumos, (1, 0)):
+            def falsa_rodada(api, a, resumo=resumo):
+                a.resumo = dict(resumo, diagnostico=[])
+                return Path("Radar.html")
+            with mock.patch.object(qt, "criar_api"), mock.patch.object(qt, "rodada", falsa_rodada), \
+                 mock.patch.object(qt.rotina, "notificar") as notificar:
+                qt.rodada_automatica(args, qt.rotina.log())
+            self.assertEqual(notificar.call_count, avisos)
+
+    def test_auto_sem_credenciais_nao_pergunta(self):
+        args = qt.ler_argumentos(["--loja", "shopee", "--auto"])
+        with mock.patch.dict(qt.os.environ, {"SHOPEE_APP_ID": "", "SHOPEE_APP_SECRET": ""}), \
+             mock.patch.object(qt, "cofre_disponivel", return_value=False), \
+             mock.patch("builtins.input", side_effect=AssertionError("não pode perguntar")), \
+             self.assertRaises(qt.Parar):
+            qt.criar_api(args)
+
+    def test_relatorio_de_ganhos_em_cache(self):
+        args = qt.ler_argumentos(["--loja", "shopee"])
+        with tempfile.TemporaryDirectory() as d, redirect_stdout(io.StringIO()), \
+             mock.patch.object(qt.ganhos, "ganhos_do_periodo",
+                               return_value={"disponivel": True, "total_txt": "R$ 1,00"}) as consulta:
+            qt.relatorio_ganhos(None, args, Path(d))
+            qt.relatorio_ganhos(None, args, Path(d))
+        self.assertEqual(consulta.call_count, 1)

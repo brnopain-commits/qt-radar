@@ -1,0 +1,24 @@
+[project]
+name = "qt-radar"
+version = "2.3"
+description = "Caçador de ofertas para afiliados (Shopee e Mercado Livre)"
+requires-python = ">=3.10"
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+extend-exclude = ["tools"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "S", "UP", "SIM"]
+ignore = [
+  "E501",   # linhas longas em textos e HTML
+  "S101",   # assert em testes
+  "S603",   # subprocess com lista fixa e sem shell (revisado)
+  "S607",   # executáveis do Windows por nome (schtasks, clip, powershell)
+  "SIM108", # if/else explícito é mais legível aqui
+  "UP017",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "B"]

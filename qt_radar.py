@@ -13,13 +13,13 @@ Credenciais são pedidas na hora (entrada oculta) ou lidas de variáveis de
 ambiente. Nunca ficam gravadas em arquivo.
 """
 import argparse
+import contextlib
 from collections import Counter
 import csv
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from getpass import getpass
 import hashlib
-from html import escape
 import io
 import json
 import os
@@ -34,22 +34,32 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 import webbrowser
 
+import ganhos
 import painel_web
+import rotina
+import verificacao
 
-VERSAO = "2.2"
+VERSAO = "2.3"
 FUSO = timezone(timedelta(hours=-3))
-COLUNAS = ("produto;plataforma;preco;frete;regiao;mediana;concorrente;"
-           "vendedor;pagamento;cupom;ja_aplicado;link;condicoes").split(";")
+COLUNAS = ["produto", "plataforma", "preco", "frete", "regiao", "mediana", "concorrente", "vendedor", "pagamento", "cupom", "ja_aplicado", "link", "condicoes"]
 
 ML_API = "https://api.mercadolibre.com"
 ML_TEMAS = ("Fritadeira elétrica sem óleo 5 L", "Smart TV 50 4K", "Fone de ouvido Bluetooth")
 
 SHOPEE_API = "https://open-api.affiliate.shopee.com.br/graphql"
-SHOPEE_TEMAS = ("air fryer", "fone bluetooth", "smartwatch", "aspirador robô", "lâmpada inteligente")
+# Nichos prontos: o usuário não precisa digitar temas.
+NICHOS = {
+    "Tech": ("fone bluetooth", "smartwatch", "carregador turbo", "power bank", "caixa de som bluetooth",
+             "mouse sem fio", "teclado mecânico", "ssd", "monitor", "webcam"),
+    "Casa": ("air fryer", "aspirador robô", "cafeteira", "liquidificador", "panela elétrica",
+             "lâmpada inteligente", "ventilador", "organizador", "jogo de panelas", "umidificador"),
+}
+SHOPEE_TEMAS = tuple(t for temas in NICHOS.values() for t in temas)
+LIMITE_PADRAO_NICHOS = 12
 # Campos confirmados em clientes públicos da Open API de afiliados (Brasil).
 SHOPEE_CAMPOS_BASE = ("itemId productName priceMin priceMax priceDiscountRate "
                       "sales ratingStar shopName offerLink productLink imageUrl")
-SHOPEE_CAMPOS = SHOPEE_CAMPOS_BASE + " commissionRate commission"
+SHOPEE_CAMPOS = SHOPEE_CAMPOS_BASE + " commissionRate commission shopType"
 # Ordem do productOfferV2. Valores vistos em clientes públicos, não na documentação oficial.
 ORDENS = {"relevancia": 1, "vendidos": 2, "comissao": 5}
 # Códigos de erro da Open API que indicam problema de acesso (não adianta repetir).
@@ -211,12 +221,12 @@ class Cliente:
                 return corpo
             except err.HTTPError as ex:
                 if ex.code == 401:
-                    raise Parar(ao_401)
+                    raise Parar(ao_401) from None
                 if ex.code == 429:
                     self.limite(tentativa, ex.headers.get("Retry-After") if ex.headers else None)
                     continue
                 if ex.code not in (500, 502, 503, 504):
-                    raise SemDados("HTTP " + str(ex.code))
+                    raise SemDados("HTTP " + str(ex.code)) from None
             except (err.URLError, TimeoutError, ConnectionError, OSError):
                 pass
             if tentativa < 3:
@@ -244,14 +254,14 @@ class MercadoLivre(Cliente):
 
     def __call__(self, rota, **param):
         url = ML_API + rota + (("?" + urlencode(param)) if param else "")
-        req = Request(url, headers={"Authorization": "Bearer " + self.token,
+        req = Request(url, headers={"Authorization": "Bearer " + self.token,  # noqa: S310 (só https fixo)
                                     "Accept": "application/json",
                                     "User-Agent": "QT-Radar-BR/" + VERSAO})
         corpo = self._abrir(req, "Token recusado (HTTP 401). Gere um novo access token pelo OAuth.")
         try:
             return json.loads(corpo, parse_float=Decimal)
         except ValueError:
-            raise SemDados("resposta inválida")
+            raise SemDados("resposta inválida") from None
 
 
 class ErroCampos(SemDados):
@@ -292,7 +302,7 @@ class Shopee(Cliente):
             try:
                 dados = json.loads(corpo, parse_float=Decimal)
             except ValueError:
-                raise SemDados("resposta inválida da Shopee")
+                raise SemDados("resposta inválida da Shopee") from None
             erros = lista(objeto(dados).get("errors"))
             primeiro = objeto(erros[0]) if erros else {}
             cod = str(objeto(primeiro.get("extensions")).get("code") or "")
@@ -434,7 +444,7 @@ def ml_avaliar(api, iid, cache, args):
     variante = str(objeto((lista(item.get("variations")) or [{}])[0]).get("id") or "-")
     return novo_produto(id=iid, chave=f"{iid}:{sid}:{variante}", nome=nome, link=link,
                         loja=texto(user.get("nickname") or sid) + (" • Oficial" if oficial else " • MercadoLíder"),
-                        preco=cent, afiliado=False)
+                        preco=cent, afiliado=False, tipo_loja=1 if oficial else None)
 
 
 def ml_simular(rota, **param):
@@ -550,7 +560,8 @@ def shopee_avaliar(n, args):
     x = novo_produto(id=iid, chave="shopee:" + iid, nome=nome, link=link,
                      loja=texto(n.get("shopName")) or "Loja Shopee", preco=preco, afiliado=True,
                      img=n.get("imageUrl"))
-    x.update(variantes=bool(teto and teto > preco),
+    x.update(teto=teto, tipo_loja=n.get("shopType"),
+             variantes=bool(teto and teto > preco),
              desconto=desconto if desconto is not None and 0 < desconto < 100 else None,
              comissao=pct, ganho=ganho, vendas=vendas, nota=nota)
     return x
@@ -561,7 +572,11 @@ def coletar_shopee(api, args, motivos, cache, produtos):
     buscas = [("item " + i, [(f"itemId:{i}", SHOPEE_CAMPOS), (f"itemId:{i}", SHOPEE_CAMPOS_BASE)])
               for i in (args.item or [])]
     temas = args.tema or ([] if buscas else list(SHOPEE_TEMAS))
-    buscas += [(tema, variantes_busca(tema, args)) for tema in temas]
+    if args.maior_comissao:
+        buscas += [(tema, ganhos.variantes_maior_comissao(tema, args.limite) + variantes_busca(tema, args))
+                   for tema in temas]
+    else:
+        buscas += [(tema, variantes_busca(tema, args)) for tema in temas]
     vistos = set()
     for rotulo, opcoes in buscas:
         try:
@@ -581,7 +596,7 @@ def coletar_shopee(api, args, motivos, cache, produtos):
                 vistos.add(iid)
             try:
                 x = shopee_avaliar(n, args)
-                x["tema"] = rotulo
+                x["tema"] = None if rotulo.startswith("item ") else rotulo
                 produtos.append(x)
             except SemDados as e:
                 motivos["produtos / " + str(e)] += 1
@@ -651,7 +666,7 @@ def ler_historico(caminho, hoje):
             print(f"  Aviso: histórico ilegível ({texto(e)[:60]}). Guardado em {reserva.name}; "
                   "recomeçando do zero.")
         except OSError:
-            raise Parar(f"Histórico ilegível e não foi possível movê-lo: {caminho}")
+            raise Parar(f"Histórico ilegível e não foi possível movê-lo: {caminho}") from None
         return {}
     corte, fim = (hoje - timedelta(days=30)).isoformat(), hoje.isoformat()
     dados = {}
@@ -723,6 +738,7 @@ def item_painel(x, args, pos):
         "comissao_txt": pct_txt(x["comissao"]),
         "nota_txt": "" if x["nota"] is None else f"{x['nota']:.1f}".replace(".", ","),
         "vendas": x["vendas"], "triagem": triagem(x, args), "tema": x.get("tema", ""),
+        "confianca": x.get("confianca"), "nova": False,
         "hist": sorted([d, v] for d, v in (x.get("hist") or {}).items())}
 
 
@@ -751,6 +767,9 @@ def rodada(api, args):
     if shopee and not args.demo and not produtos and callable(api):
         print("  Nada encontrado. Testando a conexão por partes...", flush=True)
         diag = diagnostico(api, mostrar=False)
+    resumo_ganhos = None
+    if shopee and not args.sem_ganhos and (args.demo or produtos):
+        resumo_ganhos = relatorio_ganhos(api, args, pasta)
     demo_base = {"MLB300": 33900, "MLB301": 29900, "9001": 25990, "9002": 9290}
     for x in produtos:
         if args.demo:
@@ -761,29 +780,51 @@ def rodada(api, args):
         elif usar_hist:
             comparar(x, hist.setdefault(x["chave"], {}), hoje)
             x["hist"] = dict(hist[x["chave"]])
+    for x in produtos:
+        # Na demonstração o tema é fictício ("Teste"): não vale checar se o nome fala do tema.
+        x["confianca"] = verificar(x, x.get("hist") or {}, hoje, None if args.demo else x.get("tema"))
     ordem = {"Priorizar": 0, "Conferir desconto": 1, "Observar": 2, "Sem base": 3}
-    produtos.sort(key=lambda x: (ordem[triagem(x, args)], -(x["queda"] or 0),
-                                 -(x["ganho"] or 0), x["preco"]))
-    destaques = [x for x in produtos if x["queda"] is not None and x["queda"] >= args.queda]
+    nivel = {"verificada": 0, "provavel": 1, "suspeita": 2}
+    produtos.sort(key=lambda x: (nivel.get(x["confianca"]["nivel"], 1), ordem[triagem(x, args)],
+                                 -(x["queda"] or 0), -(x["ganho"] or 0), x["preco"]))
+    destaques = [x for x in produtos if x["queda"] is not None and x["queda"] >= args.queda
+                 and x["confianca"]["nivel"] != "suspeita"]
+    reais_ = [x for x in produtos if x["confianca"]["nivel"] != "suspeita"]
     if args.demo:
         verificar_demo(produtos, destaques, shopee)
     # Saídas primeiro; o histórico só avança se tudo foi gravado.
     try:
-        for nome, lote in (("Revisar", produtos), ("Priorizar", destaques)):
+        for nome, lote in (("Revisar", reais_), ("Priorizar", destaques)):
             conteudo = csv_painel(lote, args.demo, plataforma)
-            if not all(len(l.split(";")) == 13 for l in conteudo.splitlines()):
+            if not all(len(linha.split(";")) == 13 for linha in conteudo.splitlines()):
                 raise Parar("Exportação inválida.")
             gravar(pasta / (nome + ".csv"), conteudo)
         painel = pasta / "Radar.html"
-        gravar(painel, painel_web.pagina(dados_painel(produtos, hora, args, motivos, plataforma, parcial, diag)))
+        dados = dados_painel(produtos, hora, args, motivos, plataforma, parcial, diag, resumo_ganhos)
+        if not args.demo:
+            dados["itens"], novas = acumular_do_dia(pasta / "ofertas_hoje.json", dados["itens"], agora)
+            dados["titulo"] = "Ofertas de hoje"
+            dados["atualizado"] = f"Atualizado às {agora:%H:%M}"
+        else:
+            novas = len(dados["itens"])
+        gravar(painel, painel_web.pagina(dados))
         if usar_hist:
             gravar(caminho, json.dumps(hist, ensure_ascii=False))
     except PermissionError as e:
         raise Interromper(f"Não foi possível gravar {Path(e.filename or '').name or 'um arquivo'}. "
-                          "Feche o CSV no Excel e rode de novo. O histórico não foi alterado.")
+                          "Feche o CSV no Excel e rode de novo. O histórico não foi alterado.") from None
+    args.resumo = {"total": len(produtos), "priorizar": len(destaques), "plataforma": plataforma,
+                   "suspeitas": len(produtos) - len(reais_),
+                   "conferir": sum(1 for x in reais_ if triagem(x, args) == "Conferir desconto"),
+                   "motivos": [[k.split(" / ", 1)[-1], n] for k, n in motivos.items()],
+                   "diagnostico": [list(d) for d in diag], "painel": None}
     print(f"  {len(produtos)} para revisar. {len(destaques)} com queda relevante.")
     for causa, n in motivos.items():
         print(f"  {n} | {causa}")
+    args.resumo["painel"] = painel
+    args.resumo["novas_verificadas"] = sum(
+        1 for i in dados["itens"] if i.get("nova") and (i.get("confianca") or {}).get("nivel") == "verificada")
+    args.resumo["novas"] = novas
     print("  Painel:", painel)
     print("  Lista para importar:", pasta / "Revisar.csv")
     if args.demo:
@@ -825,6 +866,66 @@ def diagnostico(api, mostrar=True):
             n, ok, det = resultado[-1]
             print(f"  {'OK  ' if ok else 'ERRO'}  {n}: {det}", flush=True)
     return resultado
+
+
+def verificar(x, hist, hoje, tema):
+    """Selo de oferta real. Um erro aqui nunca derruba a rodada."""
+    try:
+        return verificacao.avaliar(x, hist, tema, hoje)
+    except Exception as e:  # noqa: BLE001
+        rotina.log().warning("verificação falhou para %s: %s", x.get("id"), e)
+        return {"nivel": "provavel", "motivos": [], "pontos": 0}
+
+
+def acumular_do_dia(caminho, itens, agora, horas=10):
+    """Junta as rodadas do dia num só painel. Marca as novas; descarta o que sumiu há muitas horas."""
+    hoje = agora.date().isoformat()
+    try:
+        antes = json.loads(caminho.read_text(encoding="utf-8"))
+        if not isinstance(antes, dict) or antes.get("data") != hoje:
+            antes = {}
+    except (OSError, ValueError):
+        antes = {}
+    vistos = objeto(antes.get("itens"))
+    limite = (agora - timedelta(hours=horas)).isoformat()
+    atuais = {}
+    for i in itens:
+        chave = str(i["id"])
+        i = dict(i, nova=chave not in vistos, visto=agora.isoformat(timespec="minutes"),
+                 primeira=objeto(vistos.get(chave)).get("primeira") or agora.isoformat(timespec="minutes"))
+        atuais[chave] = i
+    for chave, i in vistos.items():
+        i = objeto(i)
+        if chave not in atuais and str(i.get("visto", "")) >= limite:
+            atuais[chave] = dict(i, nova=False)
+    gravar(caminho, json.dumps({"data": hoje, "itens": atuais}, ensure_ascii=False))
+    lista_final = sorted(atuais.values(), key=lambda i: (not i.get("visto", "").startswith(
+        agora.isoformat(timespec="minutes")), i.get("pos", 0)))
+    for pos, i in enumerate(lista_final):
+        i["pos"] = pos
+    return lista_final, sum(1 for i in lista_final if i.get("nova"))
+
+
+def relatorio_ganhos(api, args, pasta=None, horas=6):
+    """Comissões dos últimos 30 dias, guardadas por algumas horas. Nunca derruba a rodada."""
+    if args.demo:
+        return ganhos.ganhos_do_periodo(api, 30, demo=True)
+    cache = (pasta / "ganhos.json") if pasta else None
+    agora = datetime.now(FUSO)
+    if cache and cache.exists():
+        try:
+            guardado = json.loads(cache.read_text(encoding="utf-8"))
+            quando = datetime.fromisoformat(guardado["quando"])
+            if agora - quando < timedelta(hours=horas) and isinstance(guardado.get("resumo"), dict):
+                return guardado["resumo"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    print("  Lendo suas comissões dos últimos 30 dias...", flush=True)
+    resumo = ganhos.ganhos_do_periodo(api, 30, mostrar=print)
+    if cache and resumo.get("disponivel"):
+        with contextlib.suppress(OSError):
+            gravar(cache, json.dumps({"quando": agora.isoformat(), "resumo": resumo}, ensure_ascii=False))
+    return resumo
 
 
 def verificar_demo(produtos, destaques, shopee):
@@ -950,6 +1051,9 @@ def ler_argumentos(argv):
     p.add_argument("--loja", choices=("shopee", "mercadolivre"), default="shopee")
     p.add_argument("--demo", action="store_true", help="Teste sem credenciais nem rede.")
     p.add_argument("--diagnostico", action="store_true", help="Shopee: testa a consulta por partes.")
+    p.add_argument("--auto", action="store_true", help="Modo agendado: sem perguntas, avisa no Windows.")
+    p.add_argument("--maior-comissao", action="store_true", help="Shopee: prioriza o que paga mais comissão.")
+    p.add_argument("--sem-ganhos", action="store_true", help="Shopee: não consulta o relatório de ganhos.")
     p.add_argument("--abrir", action="store_true", help="Abre o relatório no navegador.")
     p.add_argument("--tema", action="append", help="Palavra-chave (Shopee) ou título para achar a categoria (ML). Pode repetir.")
     p.add_argument("--categoria", action="append", help="ML: código MLB da categoria. Pode repetir.")
@@ -1023,6 +1127,8 @@ def criar_api(args):
                 app_id, segredo = salvo
                 origem = "salvo"
                 print("Usando o AppID e a senha salvos neste computador.")
+        if not (app_id and segredo) and args.auto:
+            raise Parar("Sem AppID e senha guardados. Abra o QT Radar e faça uma busca para guardá-los.")
         if not (app_id and segredo):
             origem = "digitado"
             print("\nCopie o AppID e a Senha em: painel de afiliados da Shopee > Open API.")
@@ -1030,12 +1136,16 @@ def criar_api(args):
             app_id = credencial("SHOPEE_APP_ID", "AppID: ", False)
             segredo = credencial("SHOPEE_APP_SECRET", "Senha (aparece como *****): ", True)
         api = Shopee(app_id, segredo)
+        rotina.registrar_segredo(segredo)
         api.origem = origem
         if origem == "digitado" and cofre_disponivel() and sys.stdin.isatty():
             r = input("Guardar neste computador para não digitar de novo? (S/n): ").strip().lower()
             api.salvar = not r.startswith("n")
         return api
+    if args.auto and not os.environ.get("ML_ACCESS_TOKEN"):
+        raise Parar("O modo automático do Mercado Livre precisa de ML_ACCESS_TOKEN no ambiente.")
     token = credencial("ML_ACCESS_TOKEN", "Access token OAuth do Mercado Livre (oculto): ", True)
+    rotina.registrar_segredo(token)
     return MercadoLivre(token)
 
 
@@ -1072,16 +1182,23 @@ def menu():
     prefs = ler_prefs()
     temas = [texto(t) for t in lista(prefs.get("temas_shopee")) if texto(t)] or list(SHOPEE_TEMAS)
     print(f"QT Radar {VERSAO} | caçador de ofertas\n")
-    print("  Enter) Buscar na Shopee: " + ", ".join(temas))
+    resumo_temas = ("nichos Tech e Casa (" + str(len(temas)) + " temas)" if tuple(temas) == SHOPEE_TEMAS
+                    else ", ".join(temas))
+    print("  Enter) Atualizar as ofertas de hoje: " + resumo_temas)
     print("  1) Mudar os temas e buscar na Shopee")
     print("  2) Buscar no Mercado Livre")
     print("  3) Ver demonstração (dados fictícios)")
     print("  4) Testar a conexão com a Shopee")
     if cofre_disponivel():
         print("  5) Apagar o AppID e a senha salvos")
+    print("  6) Agendar buscas automáticas")
+    print("  7) Buscar o que paga mais comissão")
     print("  0) Sair\n")
     escolha = input("Escolha e tecle Enter: ").strip()
     if escolha == "0":
+        return None
+    if escolha == "6":
+        agendar_menu()
         return None
     if escolha == "5":
         print("Credenciais apagadas." if cofre_apagar() else "Não havia credenciais salvas.")
@@ -1100,43 +1217,115 @@ def menu():
     if escolha == "1":
         temas = perguntar_temas(temas)
         gravar_prefs(temas_shopee=temas)
-    elif escolha:
+    elif escolha and escolha != "7":
         print("Opção não reconhecida.")
         return None
-    print("\nBuscando... se a Shopee estiver instável, pode levar cerca de 1 minuto.")
-    return ["--loja", "shopee", "--abrir", "--historico"] + [a for t in temas for a in ("--tema", t)]
+    print("\nBuscando... pode levar de 1 a 2 minutos.")
+    extra = ["--maior-comissao"] if escolha == "7" else []
+    return (["--loja", "shopee", "--abrir", "--historico", "--limite", str(LIMITE_PADRAO_NICHOS)] + extra
+            + [a for t in temas for a in ("--tema", t)])
 
 
 def configurar_saida():
     for s in (sys.stdout, sys.stderr):
-        try:
+        with contextlib.suppress(AttributeError, ValueError):
             s.reconfigure(errors="replace")
-        except (AttributeError, ValueError):
-            pass
 
 
-def executar(argv):
+def executar(argv, interativo=False):
     args = ler_argumentos(argv)
+    log = rotina.log()
+    log.info("início: %s", " ".join(a for a in argv if a))
     if args.diagnostico and args.loja == "shopee" and not args.demo:
         diagnostico(criar_api(args))
         print(f"\nRelógio do computador (UTC): {datetime.now(timezone.utc):%H:%M:%S}. "
               "Se estiver errado, acerte a hora do Windows.")
         return
+    if args.auto:
+        esconder_janela()
+        args.abrir, args.intervalo = False, 0
+        if args.loja == "shopee" and not args.tema and not args.item:
+            args.tema = [texto(t) for t in lista(ler_prefs().get("temas_shopee")) if texto(t)] or None
+        with rotina.trava(rotina.pasta_dados()):
+            rodada_automatica(args, log)
+        return
     api = criar_api(args)
     while True:
         try:
-            painel = rodada(api, args)
+            with rotina.trava(rotina.pasta_dados()):
+                painel = rodada(api, args)
+            log.info("rodada: %s", {k: v for k, v in args.resumo.items() if k != "diagnostico"})
             if args.abrir:
                 webbrowser.open(painel.as_uri())
                 args.abrir = False
+            if interativo and not args.demo and not args.resumo["total"]:
+                oferecer_diagnostico(args)
         except Interromper as e:
+            log.warning("rodada interrompida: %s", e)
             print("  " + str(e))
             if not args.intervalo:
-                raise Parar("Rodada incompleta.")
+                raise Parar("Rodada incompleta.") from None
         if not args.intervalo:
             return
         print(f"  Próxima consulta em {args.intervalo} minutos. Ctrl+C para parar.", flush=True)
         time.sleep(args.intervalo * 60)
+
+
+def esconder_janela():
+    """No modo agendado, a janela preta do console some logo ao abrir (Windows)."""
+    if os.name != "nt":
+        return
+    with contextlib.suppress(Exception):
+        import ctypes
+        janela = ctypes.windll.kernel32.GetConsoleWindow()
+        if janela:
+            ctypes.windll.user32.ShowWindow(janela, 0)
+
+
+def rodada_automatica(args, log):
+    """Busca agendada: sem perguntas, avisa no Windows só quando há algo a fazer."""
+    try:
+        api = criar_api(args)
+        painel = rodada(api, args)
+    except (Parar, Interromper) as e:
+        log.error("busca automática falhou: %s", e)
+        rotina.notificar("QT Radar não conseguiu buscar", str(e)[:180])
+        raise
+    r = args.resumo
+    log.info("busca automática: %s", {k: v for k, v in r.items() if k != "diagnostico"})
+    if r.get("novas_verificadas"):
+        rotina.notificar(f"QT Radar: {r['novas_verificadas']} oferta(s) verificada(s) nova(s)",
+                         "Preço caiu de verdade em relação ao histórico. Abra o painel para conferir.",
+                         arquivo_para_abrir=painel)
+    elif r.get("novas"):
+        rotina.log().info("%s ofertas novas sem selo de verificada: sem aviso", r["novas"])
+
+
+def oferecer_diagnostico(args):
+    r = args.resumo
+    texto_diag = rotina.texto_diagnostico(VERSAO, r["plataforma"], r["motivos"], r["diagnostico"])
+    if rotina.copiar_area_transferencia(texto_diag):
+        print("\n  Nada encontrado. O diagnóstico (sem senhas) foi copiado: é só colar no chat de suporte.")
+
+
+def agendar_menu():
+    atuais = rotina.listar_agendamentos()
+    if atuais:
+        print("Buscas agendadas: " + ", ".join(a.get("horario") or a.get("nome", "?") for a in atuais))
+    print("\nHorários separados por vírgula, por exemplo 09:00, 13:00, 19:00.")
+    print("Enter usa 09:00, 13:00 e 19:00. Digite R para remover os agendamentos.")
+    resposta = input("Horários: ").strip()
+    if resposta.lower() == "r":
+        print(f"{rotina.desagendar()} agendamento(s) removido(s).")
+        return
+    horarios = [h.strip() for h in resposta.split(",") if h.strip()] or ["09:00", "13:00", "19:00"]
+    exe, extra = rotina.programa_atual()
+    # Os temas não vão no comando (limite de tamanho do Agendador): o modo automático lê as preferências.
+    criadas = rotina.agendar(exe, horarios, extra + ["--auto", "--loja", "shopee", "--historico",
+                                                    "--limite", str(LIMITE_PADRAO_NICHOS)])
+    print(f"Pronto: {len(criadas)} atualização(ões) por dia. As ofertas aparecem sozinhas no painel e um "
+          "aviso surge no canto da tela quando houver oferta verificada nova. Nada é postado. "
+          "O computador precisa estar ligado nesses horários.")
 
 
 def principal(argv=None):
@@ -1144,22 +1333,23 @@ def principal(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     interativo = not argv and sys.stdin is not None and sys.stdin.isatty()
     codigo_saida = 0
+    with contextlib.suppress(OSError):  # sem registro em arquivo, o programa segue
+        rotina.configurar_log(rotina.pasta_dados())
     try:
         if interativo:
             argv = menu()
         if argv is not None:
-            executar(argv)
+            executar(argv, interativo)
     except KeyboardInterrupt:
         print("\nConsulta interrompida.")
     except (Parar, EOFError, OSError, ValueError, csv.Error) as e:
+        rotina.log().error("interrompido: %s", e)
         print("Consulta interrompida:", e, file=sys.stderr)
         print("Antes de usar resultados anteriores, confira a data do relatório.", file=sys.stderr)
         codigo_saida = 1
     if interativo:
-        try:
+        with contextlib.suppress(EOFError, KeyboardInterrupt):
             input("\nTecle Enter para fechar.")
-        except (EOFError, KeyboardInterrupt):
-            pass
     return codigo_saida
 
 
