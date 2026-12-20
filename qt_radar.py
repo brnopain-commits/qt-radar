@@ -34,7 +34,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 import webbrowser
 
-VERSAO = "2.0"
+VERSAO = "2.1"
 FUSO = timezone(timedelta(hours=-3))
 COLUNAS = ("produto;plataforma;preco;frete;regiao;mediana;concorrente;"
            "vendedor;pagamento;cupom;ja_aplicado;link;condicoes").split(";")
@@ -253,7 +253,7 @@ class MercadoLivre(Cliente):
 
 
 class ErroCampos(SemDados):
-    """A API não aceitou algum campo pedido."""
+    """A API não aceitou a forma da consulta (campos ou parâmetros)."""
 
 
 class Shopee(Cliente):
@@ -309,8 +309,11 @@ class Shopee(Cliente):
                         if self.origem == "salvo" else "")
                 raise Parar(f"A Shopee recusou o acesso (código {cod}). Confira AppID e senha "
                             "e o relógio do computador." + dica)
-            if cod == "10010" or "cannot query field" in msg.lower():
-                raise ErroCampos(f"campos recusados: {msg}")
+            if cod == "10000" and tentativa == 0:
+                time.sleep(3)  # erro interno da Shopee: tenta mais uma vez
+                continue
+            if cod in ("10000", "10010") or "cannot query field" in msg.lower():
+                raise ErroCampos(f"consulta recusada ({cod or 'sem código'}): {msg}")
             raise SemDados(f"Shopee {cod or 'erro'}: {msg}")
         raise Interromper("Limite de consultas da Shopee. Tente mais tarde.")
 
@@ -466,17 +469,32 @@ def shopee_query(filtro, campos):
     return "{productOfferV2(" + filtro + "){nodes{" + campos + "}}}"
 
 
-def shopee_nodes(api, filtro, estado):
-    """Consulta com os campos completos; se a API recusar algum, repete só com os básicos."""
-    try:
-        dados = api(shopee_query(filtro, estado.get("campos", SHOPEE_CAMPOS)))
-    except ErroCampos:
-        if estado.get("campos") == SHOPEE_CAMPOS_BASE:
-            raise
-        estado["campos"] = SHOPEE_CAMPOS_BASE
-        print("  A Shopee não aceitou os campos de comissão. Seguindo sem eles.")
-        dados = api(shopee_query(filtro, SHOPEE_CAMPOS_BASE))
-    return [objeto(n) for n in lista(objeto(dados.get("productOfferV2")).get("nodes"))]
+def variantes_busca(tema, args):
+    """Formas da busca, da mais completa à mais simples. A primeira aceita fica memorizada."""
+    k = "keyword:" + json.dumps(tema)
+    com_ordem = f"{k},sortType:{ORDENS[args.ordem]},page:1,limit:{args.limite}"
+    sem_ordem = f"{k},page:1,limit:{args.limite}"
+    return [(com_ordem, SHOPEE_CAMPOS), (com_ordem, SHOPEE_CAMPOS_BASE),
+            (sem_ordem, SHOPEE_CAMPOS_BASE), (f"{k},limit:{min(args.limite, 10)}", SHOPEE_CAMPOS_BASE)]
+
+
+def shopee_nodes(api, opcoes, estado):
+    """Tenta as variantes a partir da última que funcionou."""
+    inicio = estado.get("variante", 0)
+    ultimo = None
+    for i in range(inicio, len(opcoes)):
+        filtro, campos = opcoes[i]
+        try:
+            dados = api(shopee_query(filtro, campos))
+        except ErroCampos as e:
+            ultimo = e
+            if i + 1 < len(opcoes):
+                print("  A Shopee recusou a consulta; tentando uma forma mais simples...", flush=True)
+            continue
+        if i != inicio:
+            estado["variante"] = i
+        return [objeto(n) for n in lista(objeto(dados.get("productOfferV2")).get("nodes"))]
+    raise ultimo or SemDados("consulta recusada")
 
 
 def comissao_pct(v):
@@ -525,21 +543,19 @@ def shopee_avaliar(n, args):
 
 def coletar_shopee(api, args, motivos, cache, produtos):
     estado = cache.setdefault("shopee", {})
-    filtros = [f"itemId:{i}" for i in (args.item or [])]
-    temas = args.tema or ([] if filtros else list(SHOPEE_TEMAS))
-    for tema in temas:
-        filtros.append(f"keyword:{json.dumps(tema)},sortType:{ORDENS[args.ordem]},"
-                       f"page:1,limit:{args.limite}")
+    buscas = [("item " + i, [(f"itemId:{i}", SHOPEE_CAMPOS), (f"itemId:{i}", SHOPEE_CAMPOS_BASE)])
+              for i in (args.item or [])]
+    temas = args.tema or ([] if buscas else list(SHOPEE_TEMAS))
+    buscas += [(tema, variantes_busca(tema, args)) for tema in temas]
     vistos = set()
-    for filtro in filtros:
+    for rotulo, opcoes in buscas:
         try:
-            nodes = shopee_nodes(api, filtro, estado)
+            nodes = shopee_nodes(api, opcoes, estado if not rotulo.startswith("item ") else {})
             if not nodes:
                 raise SemDados("busca sem resultados")
         except SemDados as e:
             motivos["busca / " + str(e)] += 1
             continue
-        rotulo = filtro.split(",")[0].replace("keyword:", "").replace("itemId:", "item ")
         print(f"  {texto(rotulo)}: {len(nodes)} produtos", flush=True)
         for n in nodes:
             iid = numero(n.get("itemId"))
@@ -771,6 +787,33 @@ def rodada(api, args):
     return painel
 
 
+SONDAS = [
+    ("Consulta mínima (lista geral)", "{productOfferV2(listType:0,page:1,limit:1){nodes{itemId}}}"),
+    ("Busca por palavra", '{productOfferV2(keyword:"fone",page:1,limit:1){nodes{itemId productName}}}'),
+    ("Busca com ordem (sortType 2)",
+     '{productOfferV2(keyword:"fone",sortType:2,page:1,limit:1){nodes{itemId}}}'),
+    ("Campos básicos", '{productOfferV2(keyword:"fone",page:1,limit:1){nodes{' + SHOPEE_CAMPOS_BASE + "}}}"),
+    ("Campos de comissão", '{productOfferV2(keyword:"fone",page:1,limit:1){nodes{itemId commissionRate commission}}}'),
+]
+
+
+def diagnostico(api):
+    agora = datetime.now(timezone.utc)
+    print(f"\nDiagnóstico da Shopee | relógio do computador: {agora:%d/%m/%Y %H:%M:%S} UTC")
+    print("Compare com o horário real. Diferença de minutos causa recusa.\n")
+    for nome, query in SONDAS:
+        try:
+            dados = api(query)
+            n = len(lista(objeto(dados.get("productOfferV2")).get("nodes")))
+            print(f"  OK    {nome}: {n} item(ns)")
+        except Parar as e:
+            print(f"  ERRO  {nome}: {e}")
+            return
+        except (SemDados, Interromper) as e:
+            print(f"  ERRO  {nome}: {e}")
+    print("\nMande um print desta tela (o AppID pode aparecer; a senha não aparece).")
+
+
 def verificar_demo(produtos, destaques, shopee):
     if shopee:
         ok = ([p["id"] for p in produtos] == ["9001", "9003", "9002"]
@@ -893,6 +936,7 @@ def ler_argumentos(argv):
     p = argparse.ArgumentParser(description=f"QT Radar {VERSAO} | Shopee e Mercado Livre")
     p.add_argument("--loja", choices=("shopee", "mercadolivre"), default="shopee")
     p.add_argument("--demo", action="store_true", help="Teste sem credenciais nem rede.")
+    p.add_argument("--diagnostico", action="store_true", help="Shopee: testa a consulta por partes.")
     p.add_argument("--abrir", action="store_true", help="Abre o relatório no navegador.")
     p.add_argument("--tema", action="append", help="Palavra-chave (Shopee) ou título para achar a categoria (ML). Pode repetir.")
     p.add_argument("--categoria", action="append", help="ML: código MLB da categoria. Pode repetir.")
@@ -991,8 +1035,11 @@ def menu():
     print("  4) Buscar ofertas no Mercado Livre")
     if cofre_disponivel():
         print("  5) Apagar o AppID e a senha da Shopee salvos neste computador")
+    print("  6) Diagnóstico da conexão com a Shopee")
     print("  0) Sair\n")
     escolha = input("Escolha e tecle Enter: ").strip()
+    if escolha == "6":
+        return ["--loja", "shopee", "--diagnostico"]
     if escolha == "5":
         print("Credenciais apagadas." if cofre_apagar() else "Não havia credenciais salvas.")
         return None
@@ -1025,6 +1072,9 @@ def configurar_saida():
 
 def executar(argv):
     args = ler_argumentos(argv)
+    if args.diagnostico and args.loja == "shopee" and not args.demo:
+        diagnostico(criar_api(args))
+        return
     api = criar_api(args)
     while True:
         try:

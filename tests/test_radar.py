@@ -119,15 +119,40 @@ class Shopee(unittest.TestCase):
         with mock.patch.object(qt.time, "sleep"), redirect_stdout(io.StringIO()):
             self.assertEqual(api("{x}"), {"ok": 1})
 
-    def test_campos_recusados_repete_com_basicos(self):
-        api = self.respostas(
-            {"errors": [{"message": "Cannot query field 'commission'", "extensions": {"code": 10010}}]},
-            {"data": {"productOfferV2": {"nodes": [{"itemId": 1}]}}})
+    def test_erro_10000_tenta_forma_mais_simples(self):
+        erro = {"errors": [{"message": "error [10000]: System Error", "extensions": {"code": 10000}}]}
+        api = self.respostas(erro, erro, {"data": {"productOfferV2": {"nodes": [{"itemId": 1}]}}})
+        enviados = []
+        original = api.__call__
         estado = {}
-        with redirect_stdout(io.StringIO()):
-            nodes = qt.shopee_nodes(api, 'keyword:"x"', estado)
+        args = qt.ler_argumentos(["--loja", "shopee"])
+        with mock.patch.object(qt.time, "sleep"), redirect_stdout(io.StringIO()), \
+             mock.patch.object(qt.Shopee, "__call__", lambda self, q: enviados.append(q) or original(q)):
+            nodes = qt.shopee_nodes(api, qt.variantes_busca("air fryer", args), estado)
         self.assertEqual(nodes, [{"itemId": 1}])
-        self.assertEqual(estado["campos"], qt.SHOPEE_CAMPOS_BASE)
+        self.assertEqual(estado["variante"], 1)
+        self.assertIn("commission", enviados[0])
+        self.assertNotIn("commission", enviados[1])
+
+    def test_todas_recusadas_vira_motivo(self):
+        erro = {"errors": [{"message": "System Error", "extensions": {"code": 10000}}]}
+        api = self.respostas(*([erro] * 8))
+        args = qt.ler_argumentos(["--loja", "shopee", "--tema", "x"])
+        motivos = qt.Counter()
+        with mock.patch.object(qt.time, "sleep"), redirect_stdout(io.StringIO()):
+            qt.coletar_shopee(api, args, motivos, {}, [])
+        self.assertEqual(sum(motivos.values()), 1)
+        self.assertIn("10000", list(motivos)[0])
+
+    def test_diagnostico(self):
+        erro = {"errors": [{"message": "System Error", "extensions": {"code": 10000}}]}
+        ok = {"data": {"productOfferV2": {"nodes": [{"itemId": 1}]}}}
+        api = self.respostas(ok, ok, erro, erro, ok, ok)
+        with mock.patch.object(qt.time, "sleep"), redirect_stdout(io.StringIO()) as out:
+            qt.diagnostico(api)
+        texto = out.getvalue()
+        self.assertEqual(texto.count("OK  "), 4)
+        self.assertIn("ERRO  Busca com ordem", texto)
 
     def test_credenciais_invalidas(self):
         for app, seg in (("abc", "x"), ("18000000001", ""), ("18000000001", "com espaco")):
