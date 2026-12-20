@@ -1,0 +1,6 @@
+Resultados_QT/
+__pycache__/
+build/
+dist/
+*.spec
+.env

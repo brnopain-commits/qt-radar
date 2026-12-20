@@ -1,0 +1,930 @@
+#!/usr/bin/env python3
+"""QT Radar 2 | Caçador de ofertas para Shopee e Mercado Livre Brasil.
+
+Dois cliques no QT_Radar.exe abrem um menu. Também aceita linha de comando:
+
+Teste local:   QT_Radar.exe --demo --loja shopee --abrir
+Shopee:        QT_Radar.exe --loja shopee --tema "air fryer" --tema "fone bluetooth" --abrir
+Mercado Livre: QT_Radar.exe --loja mercadolivre --tema "Smart TV 50 4K" --abrir
+Ajuda:         QT_Radar.exe --help
+
+Somente leitura: o robô não posta, não compra e não envia mensagens.
+Credenciais são pedidas na hora (entrada oculta) ou lidas de variáveis de
+ambiente. Nunca ficam gravadas em arquivo.
+"""
+import argparse
+from collections import Counter
+import csv
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from getpass import getpass
+import hashlib
+from html import escape
+import io
+import json
+import os
+from pathlib import Path
+import re
+from statistics import median
+import sys
+import tempfile
+import time
+import urllib.error as err
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+import webbrowser
+
+VERSAO = "2.0"
+FUSO = timezone(timedelta(hours=-3))
+COLUNAS = ("produto;plataforma;preco;frete;regiao;mediana;concorrente;"
+           "vendedor;pagamento;cupom;ja_aplicado;link;condicoes").split(";")
+
+ML_API = "https://api.mercadolibre.com"
+ML_TEMAS = ("Fritadeira elétrica sem óleo 5 L", "Smart TV 50 4K", "Fone de ouvido Bluetooth")
+
+SHOPEE_API = "https://open-api.affiliate.shopee.com.br/graphql"
+SHOPEE_TEMAS = ("air fryer", "fone bluetooth", "smartwatch", "aspirador robô", "lâmpada inteligente")
+# Campos confirmados em clientes públicos da Open API de afiliados (Brasil).
+SHOPEE_CAMPOS_BASE = ("itemId productName priceMin priceMax priceDiscountRate "
+                      "sales ratingStar shopName offerLink productLink")
+SHOPEE_CAMPOS = SHOPEE_CAMPOS_BASE + " commissionRate commission"
+# Ordem do productOfferV2. Valores vistos em clientes públicos, não na documentação oficial.
+ORDENS = {"relevancia": 1, "vendidos": 2, "comissao": 5}
+# Códigos de erro da Open API que indicam problema de acesso (não adianta repetir).
+SHOPEE_ACESSO = {"10020", "10031", "10032", "10033", "10034", "10035"}
+
+
+def pasta_base():
+    """Pasta do programa. No .exe é a pasta do executável, não a pasta temporária."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+class Parar(Exception):
+    """Erro que impede continuar (credencial recusada, entrada inválida)."""
+
+
+class Interromper(Exception):
+    """Para esta rodada, mas mantém o que já foi coletado."""
+
+
+class SemDados(Exception):
+    """Uma consulta individual não está disponível; o item é pulado."""
+
+
+class SemRedirecionar(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # Nunca encaminhar credenciais para outro destino.
+
+
+# ----------------------------------------------------------------- utilidades
+
+def numero(v):
+    s = str(v)
+    return s if re.fullmatch(r"[1-9][0-9]{0,19}", s) else ""
+
+
+def codigo(v):
+    return str(v) if re.fullmatch(r"MLB[0-9]{1,18}", str(v)) else ""
+
+
+def valor(v):
+    """Reais (texto ou número) em centavos inteiros. None se inválido."""
+    try:
+        n = Decimal(str(v).strip().replace(",", "."))
+        if n.is_finite() and Decimal("0.01") <= n <= Decimal("9999999.99"):
+            return int((n * 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+    except (InvalidOperation, ValueError):
+        pass
+    return None
+
+
+def piso_centavos(v):
+    """Aceita qualquer forma de zero ('0', '0.0', '00', '0,00') e valores em reais."""
+    try:
+        n = Decimal(str(v).strip().replace(",", "."))
+    except InvalidOperation:
+        return None
+    if not n.is_finite() or n < 0:
+        return None
+    return 0 if n == 0 else valor(v)
+
+
+def decimal(v):
+    try:
+        n = Decimal(str(v).strip().replace(",", "."))
+        return n if n.is_finite() else None
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def reais(n):
+    return f"{n // 100},{n % 100:02d}"
+
+
+def texto(v):
+    """Uma linha limpa: sem caracteres de controle, ponto e vírgula ou aspas duplas."""
+    s = "".join(c if c.isprintable() else " " for c in str(v or ""))
+    return " ".join(s.replace(";", ",").replace('"', "'").split())
+
+
+def campo(v):
+    s = texto(v)
+    return "'" + s if s.startswith(("=", "+", "-", "@")) else s
+
+
+def permalink(v):
+    """Link de anúncio do Mercado Livre, sem parâmetros. Vazio se suspeito."""
+    try:
+        u = urlsplit(str(v))
+        host = u.hostname or ""
+        if (u.scheme not in ("http", "https") or u.username or u.password or u.port
+                or not (host == "mercadolivre.com.br" or host.endswith(".mercadolivre.com.br"))
+                or not u.path.startswith("/") or u.path == "/" or "/checkout" in u.path
+                or any(c in u.path for c in ' ;"\\\r\n\t')):
+            return ""
+        return "https://" + host + u.path
+    except ValueError:
+        return ""
+
+
+def link_shopee(v):
+    """Link de afiliado da Shopee (offerLink). Mantém a consulta, que carrega o rastreio."""
+    try:
+        s = str(v or "")
+        u = urlsplit(s)
+        host = (u.hostname or "").lower()
+        if (u.scheme != "https" or u.username or u.password or u.port
+                or not (host in ("shopee.com.br", "shp.ee") or host.endswith(".shopee.com.br"))
+                or any(c in s for c in ' ;"\\<>\r\n\t')):
+            return ""
+        return s
+    except ValueError:
+        return ""
+
+
+def objeto(v):
+    return v if isinstance(v, dict) else {}
+
+
+def lista(v):
+    return v if isinstance(v, list) else []
+
+
+def gravar(caminho, conteudo):
+    """Substitui o arquivo só depois de escrever a nova versão por completo."""
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=caminho.parent, delete=False, mode="w",
+                                         encoding="utf-8", newline="",
+                                         prefix=".tmp_", suffix=".parcial") as h:
+            tmp = Path(h.name)
+            h.write(conteudo)
+        tmp.replace(caminho)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+# ------------------------------------------------------------------ rede
+
+class Cliente:
+    """Requisições com pausa mínima, repetição em falhas temporárias e 429 com espera."""
+    pausa = 0.4
+
+    def __init__(self):
+        self.http = build_opener(SemRedirecionar())
+        self.proxima = 0
+        self.falhas_seguidas = 0
+
+    def _abrir(self, req, ao_401):
+        for tentativa in range(4):
+            time.sleep(max(0, self.proxima - time.monotonic()))
+            self.proxima = time.monotonic() + self.pausa
+            try:
+                with self.http.open(req, timeout=20) as f:
+                    corpo = f.read()
+                self.falhas_seguidas = 0
+                return corpo
+            except err.HTTPError as ex:
+                if ex.code == 401:
+                    raise Parar(ao_401)
+                if ex.code == 429:
+                    self.limite(tentativa, ex.headers.get("Retry-After") if ex.headers else None)
+                    continue
+                if ex.code not in (500, 502, 503, 504):
+                    raise SemDados("HTTP " + str(ex.code))
+            except (err.URLError, TimeoutError, ConnectionError, OSError):
+                pass
+            if tentativa < 3:
+                time.sleep(2 ** tentativa)
+        self.falhas_seguidas += 1
+        if self.falhas_seguidas >= 3:
+            raise Interromper("Sem conexão estável. Verifique a internet e tente depois.")
+        raise SemDados("falha de conexão")
+
+    def limite(self, tentativa, espera=None):
+        if tentativa >= 3:
+            raise Interromper("Limite de consultas atingido. Aumente o intervalo e tente depois.")
+        segundos = int(espera) if str(espera or "").isdigit() else 15 * (tentativa + 1)
+        segundos = min(max(segundos, 5), 120)
+        print(f"  Limite de consultas. Aguardando {segundos} s...", flush=True)
+        time.sleep(segundos)
+
+
+class MercadoLivre(Cliente):
+    def __init__(self, token):
+        super().__init__()
+        if not token or not token.isascii() or any(c.isspace() for c in token):
+            raise Parar("Token ausente ou inválido. Forneça um access token OAuth.")
+        self.token = token
+
+    def __call__(self, rota, **param):
+        url = ML_API + rota + (("?" + urlencode(param)) if param else "")
+        req = Request(url, headers={"Authorization": "Bearer " + self.token,
+                                    "Accept": "application/json",
+                                    "User-Agent": "QT-Radar-BR/" + VERSAO})
+        corpo = self._abrir(req, "Token recusado (HTTP 401). Gere um novo access token pelo OAuth.")
+        try:
+            return json.loads(corpo, parse_float=Decimal)
+        except ValueError:
+            raise SemDados("resposta inválida")
+
+
+class ErroCampos(SemDados):
+    """A API não aceitou algum campo pedido."""
+
+
+class Shopee(Cliente):
+    pausa = 1.0
+
+    def __init__(self, app_id, segredo):
+        super().__init__()
+        app_id = str(app_id or "").strip()
+        if not re.fullmatch(r"[0-9]{4,20}", app_id):
+            raise Parar("AppID inválido. Use o número do painel de afiliados > Open API.")
+        if not segredo or not segredo.isascii() or any(c.isspace() for c in segredo):
+            raise Parar("Senha da API ausente ou inválida.")
+        self.app_id, self.segredo = app_id, segredo
+
+    def assinar(self, payload, ts):
+        fator = self.app_id + ts + payload + self.segredo
+        return hashlib.sha256(fator.encode("utf-8")).hexdigest()
+
+    def __call__(self, query):
+        for tentativa in range(4):
+            payload = json.dumps({"query": query}, separators=(",", ":"))
+            ts = str(int(time.time()))
+            req = Request(SHOPEE_API, data=payload.encode("utf-8"), method="POST", headers={
+                "Content-Type": "application/json",
+                "Authorization": (f"SHA256 Credential={self.app_id}, Timestamp={ts}, "
+                                  f"Signature={self.assinar(payload, ts)}"),
+                "User-Agent": "QT-Radar-BR/" + VERSAO})
+            corpo = self._abrir(req, "A Shopee recusou o acesso (HTTP 401). Confira AppID e senha.")
+            try:
+                dados = json.loads(corpo, parse_float=Decimal)
+            except ValueError:
+                raise SemDados("resposta inválida da Shopee")
+            erros = lista(objeto(dados).get("errors"))
+            if not erros:
+                return objeto(objeto(dados).get("data"))
+            primeiro = objeto(erros[0])
+            cod = str(objeto(primeiro.get("extensions")).get("code") or "")
+            msg = texto(primeiro.get("message"))[:160]
+            if cod == "10030" or "rate limit" in msg.lower():
+                self.limite(tentativa)
+                continue
+            if cod in SHOPEE_ACESSO:
+                raise Parar(f"A Shopee recusou o acesso (código {cod}). Confira AppID e senha "
+                            "(se redefiniu a senha, use a nova) e o relógio do computador.")
+            if cod == "10010" or "cannot query field" in msg.lower():
+                raise ErroCampos(f"campos recusados: {msg}")
+            raise SemDados(f"Shopee {cod or 'erro'}: {msg}")
+        raise Interromper("Limite de consultas da Shopee. Tente mais tarde.")
+
+
+# ------------------------------------------------------------ Mercado Livre
+
+def ids_anuncios(api, posicao):
+    """Um resultado pode ser um anúncio, uma página de catálogo ou um produto do vendedor."""
+    pid = str(posicao.get("id", ""))
+    tipo = posicao.get("type")
+    if re.fullmatch(r"MLBU[0-9]{1,18}", pid):
+        up = objeto(api("/user-products/" + pid))
+        sid = numero(up.get("seller_id"))
+        if not sid:
+            raise SemDados("produto de vendedor sem ID acessível")
+        res = objeto(api(f"/users/{sid}/items/search", user_product_id=pid))
+        ids = [i for i in lista(res.get("results")) if codigo(i)]
+        if not ids:
+            raise SemDados("produto de vendedor sem anúncio disponível")
+        return ids[:3]
+    if not codigo(pid):
+        raise SemDados("ID não reconhecido")
+    if tipo == "ITEM":
+        return [pid]
+    if tipo == "PRODUCT":
+        prod = objeto(api("/products/" + pid))
+        item = codigo(objeto(prod.get("buy_box_winner")).get("item_id"))
+        if not item:
+            raise SemDados("catálogo sem anúncio vencedor")
+        return [item]
+    raise SemDados("tipo não suportado")
+
+
+def ml_descobrir(api, args, motivos):
+    cats = set(args.categoria or [])
+    ids = list(dict.fromkeys(args.item or []))
+    temas = args.tema or ([] if cats or ids else list(ML_TEMAS))
+    for tema in temas:
+        try:
+            achados = lista(api("/sites/MLB/domain_discovery/search", q=tema, limit=1))
+            cat = objeto(achados[0]) if achados else {}
+            cid = codigo(cat.get("category_id"))
+            if not cid:
+                raise SemDados("categoria não identificada")
+            cats.add(cid)
+            print(f"  {texto(tema)} -> {texto(cat.get('category_name')) or cid} ({cid})")
+        except SemDados as e:
+            motivos["categorias / " + str(e)] += 1
+    vistos = set()
+    for cid in sorted(cats):
+        try:
+            ranking = lista(objeto(api("/highlights/MLB/category/" + cid)).get("content"))[:args.limite]
+            if not ranking:
+                raise SemDados("ranking vazio")
+        except SemDados as e:
+            motivos["ranking / " + str(e)] += 1
+            continue
+        for row in ranking:
+            row = objeto(row)
+            chave = (str(row.get("type")), str(row.get("id")))
+            if chave in vistos:
+                continue
+            vistos.add(chave)
+            try:
+                ids.extend(ids_anuncios(api, row))
+            except SemDados as e:
+                motivos["catálogo / " + str(e)] += 1
+    return list(dict.fromkeys(ids))
+
+
+def ml_avaliar(api, iid, cache, args):
+    item = objeto(api("/items/" + iid))
+    if item.get("id") != iid or item.get("site_id") != "MLB":
+        raise SemDados("identificação divergente")
+    if item.get("condition") != "new" or item.get("status") != "active":
+        raise SemDados("usado ou inativo")
+    if not numero(item.get("available_quantity")):
+        raise SemDados("estoque não comprovado")
+    if len(lista(item.get("variations"))) > 1:
+        raise SemDados("várias variantes no anúncio")
+    nome, link = texto(item.get("title")), permalink(item.get("permalink"))
+    sid = numero(item.get("seller_id"))
+    if not nome or not link or not sid:
+        raise SemDados("nome, vendedor ou link inválido")
+    if sid in args.bloquear:
+        raise SemDados("vendedor bloqueado")
+    oficial = bool(numero(item.get("official_store_id")))
+    if not oficial and not args.lideres:
+        raise SemDados("fora de loja oficial")
+    if sid not in cache:
+        cache[sid] = objeto(api("/users/" + sid))
+    user = cache[sid]
+    rep = objeto(user.get("seller_reputation"))
+    if (numero(user.get("id")) != sid or rep.get("level_id") != "5_green"
+            or rep.get("real_level") not in (None, "", "5_green", "green")):
+        raise SemDados("reputação insuficiente ou não informada")
+    if not oficial:
+        concluidas = int(numero(objeto(rep.get("transactions")).get("completed")) or 0)
+        if rep.get("power_seller_status") not in ("gold", "platinum") or concluidas < 100:
+            raise SemDados("histórico insuficiente")
+    preco = objeto(api("/items/" + iid + "/sale_price", context="channel_marketplace"))
+    cent = valor(preco.get("amount"))
+    if preco.get("currency_id") != "BRL" or not cent:
+        raise SemDados("preço indisponível em reais")
+    if cent < args.piso:
+        raise SemDados("abaixo do piso")
+    variante = str(objeto((lista(item.get("variations")) or [{}])[0]).get("id") or "-")
+    return novo_produto(id=iid, chave=f"{iid}:{sid}:{variante}", nome=nome, link=link,
+                        loja=texto(user.get("nickname") or sid) + (" • Oficial" if oficial else " • MercadoLíder"),
+                        preco=cent, afiliado=False)
+
+
+def ml_simular(rota, **param):
+    """Imita as respostas da API para exercitar o mesmo fluxo, sem rede."""
+    if rota.endswith("/domain_discovery/search"):
+        return [{"category_id": "MLB100", "category_name": "Categoria simulada"}]
+    if rota.startswith("/highlights/"):
+        return {"content": [{"id": "MLB200", "type": "PRODUCT"},
+                            {"id": "MLB301", "type": "ITEM"}, {"id": "MLB302", "type": "ITEM"},
+                            {"id": "MLB303", "type": "ITEM"}, {"id": "MLB304", "type": "ITEM"}]}
+    if rota == "/products/MLB200":
+        return {"buy_box_winner": {"item_id": "MLB300"}}
+    if rota.startswith("/users/"):
+        return {"id": 123, "nickname": "Loja de demonstração",
+                "seller_reputation": {"level_id": "5_green"}}
+    if rota.endswith("/sale_price"):
+        return {"currency_id": "BRL", "amount": {"MLB300": 249, "MLB301": 289,
+                                                 "MLB302": 129}.get(rota.split("/")[2], 179)}
+    if rota.startswith("/items/"):
+        item = rota.split("/")[-1]
+        return {"id": item, "site_id": "MLB", "condition": "new", "status": "active",
+                "seller_id": 123, "official_store_id": None if item == "MLB304" else 50,
+                "available_quantity": 0 if item == "MLB303" else 1,
+                "title": {"MLB300": "Fritadeira fictícia 5 L", "MLB301": "Cafeteira fictícia",
+                          "MLB302": "Fone fictício"}.get(item, "Excluído"),
+                "permalink": "https://produto.mercadolivre.com.br/" + item}
+    raise SemDados("simulação desconhecida")
+
+
+def coletar_ml(api, args, motivos, cache, produtos):
+    ids = ml_descobrir(api, args, motivos)
+    print(f"  {len(ids)} anúncios distintos para conferir.", flush=True)
+    for iid in ids:
+        try:
+            produtos.append(ml_avaliar(api, iid, cache, args))
+        except SemDados as e:
+            motivos["anúncios / " + str(e)] += 1
+
+
+# ------------------------------------------------------------------- Shopee
+
+def shopee_query(filtro, campos):
+    return "{productOfferV2(" + filtro + "){nodes{" + campos + "}}}"
+
+
+def shopee_nodes(api, filtro, estado):
+    """Consulta com os campos completos; se a API recusar algum, repete só com os básicos."""
+    try:
+        dados = api(shopee_query(filtro, estado.get("campos", SHOPEE_CAMPOS)))
+    except ErroCampos:
+        if estado.get("campos") == SHOPEE_CAMPOS_BASE:
+            raise
+        estado["campos"] = SHOPEE_CAMPOS_BASE
+        print("  A Shopee não aceitou os campos de comissão. Seguindo sem eles.")
+        dados = api(shopee_query(filtro, SHOPEE_CAMPOS_BASE))
+    return [objeto(n) for n in lista(objeto(dados.get("productOfferV2")).get("nodes"))]
+
+
+def comissao_pct(v):
+    """Aceita fração (0.08) ou percentual (8) e devolve percentual. Formato não documentado."""
+    n = decimal(v)
+    if n is None or n < 0:
+        return None
+    return n * 100 if n < 1 else n
+
+
+def shopee_avaliar(n, args):
+    iid = numero(n.get("itemId"))
+    nome = texto(n.get("productName"))
+    link = link_shopee(n.get("offerLink"))
+    if not iid or not nome:
+        raise SemDados("produto sem identificação")
+    if not link:
+        raise SemDados("sem link de afiliado")
+    if iid in args.bloquear:
+        raise SemDados("produto bloqueado")
+    preco, teto = valor(n.get("priceMin")), valor(n.get("priceMax"))
+    if not preco:
+        raise SemDados("preço indisponível")
+    if preco < args.piso:
+        raise SemDados("abaixo do piso")
+    nota = decimal(n.get("ratingStar"))
+    if nota is None or nota <= 0:
+        raise SemDados("nota não informada")
+    if nota < args.nota:
+        raise SemDados("nota abaixo do mínimo")
+    vendas = int(numero(n.get("sales")) or 0)
+    if vendas < args.vendas:
+        raise SemDados("poucas vendas")
+    desconto = decimal(n.get("priceDiscountRate"))
+    pct = comissao_pct(n.get("commissionRate"))
+    ganho = valor(n.get("commission"))
+    if ganho is None and pct is not None:
+        ganho = int((Decimal(preco) * pct / 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+    x = novo_produto(id=iid, chave="shopee:" + iid, nome=nome, link=link,
+                     loja=texto(n.get("shopName")) or "Loja Shopee", preco=preco, afiliado=True)
+    x.update(variantes=bool(teto and teto > preco),
+             desconto=desconto if desconto is not None and 0 < desconto < 100 else None,
+             comissao=pct, ganho=ganho, vendas=vendas, nota=nota)
+    return x
+
+
+def coletar_shopee(api, args, motivos, cache, produtos):
+    estado = cache.setdefault("shopee", {})
+    filtros = [f"itemId:{i}" for i in (args.item or [])]
+    temas = args.tema or ([] if filtros else list(SHOPEE_TEMAS))
+    for tema in temas:
+        filtros.append(f"keyword:{json.dumps(tema)},sortType:{ORDENS[args.ordem]},"
+                       f"page:1,limit:{args.limite}")
+    vistos = set()
+    for filtro in filtros:
+        try:
+            nodes = shopee_nodes(api, filtro, estado)
+            if not nodes:
+                raise SemDados("busca sem resultados")
+        except SemDados as e:
+            motivos["busca / " + str(e)] += 1
+            continue
+        rotulo = filtro.split(",")[0].replace("keyword:", "").replace("itemId:", "item ")
+        print(f"  {texto(rotulo)}: {len(nodes)} produtos", flush=True)
+        for n in nodes:
+            iid = numero(n.get("itemId"))
+            if iid and iid in vistos:
+                continue
+            if iid:
+                vistos.add(iid)
+            try:
+                produtos.append(shopee_avaliar(n, args))
+            except SemDados as e:
+                motivos["produtos / " + str(e)] += 1
+
+
+def shopee_simular(query):
+    """Respostas fictícias da Open API, sem rede."""
+    base = {"shopName": "Loja de demonstração", "ratingStar": "4.8", "sales": 1200,
+            "priceDiscountRate": 0, "commissionRate": "0.08"}
+    nodes = [
+        dict(base, itemId=9001, productName="Air fryer fictícia 4 L", priceMin="219.90",
+             priceMax="219.90", priceDiscountRate=35, commissionRate="0.1",
+             offerLink="https://s.shopee.com.br/demo1"),
+        dict(base, itemId=9002, productName="Fone Bluetooth fictício", priceMin="89.90",
+             priceMax="99.90", offerLink="https://s.shopee.com.br/demo2"),
+        dict(base, itemId=9003, productName="Smartwatch fictício", priceMin="159.00",
+             priceMax="159.00", priceDiscountRate=40, offerLink="https://s.shopee.com.br/demo3"),
+        dict(base, itemId=9004, productName="Excluído: nota baixa", priceMin="120.00",
+             priceMax="120.00", ratingStar="3.9", offerLink="https://s.shopee.com.br/demo4"),
+        dict(base, itemId=9005, productName="Excluído: sem link", priceMin="140.00",
+             priceMax="140.00", offerLink=""),
+        dict(base, itemId=9006, productName="Excluído: barato demais", priceMin="19.90",
+             priceMax="19.90", offerLink="https://s.shopee.com.br/demo6"),
+    ]
+    return {"productOfferV2": {"nodes": nodes}}
+
+
+# ---------------------------------------------------------------- histórico
+
+def novo_produto(**k):
+    x = dict(base=None, queda=None, variantes=False, desconto=None, comissao=None,
+             ganho=None, vendas=None, nota=None)
+    x.update(k)
+    return x
+
+
+def comparar(produto, dias, hoje):
+    """Compara com a mediana das mínimas de dias anteriores (pelo menos 7 nos últimos 30)."""
+    inicio, fim = (hoje - timedelta(days=30)).isoformat(), hoje.isoformat()
+    antigos = [v for d, v in dias.items() if inicio <= d < fim and type(v) is int and v > 0]
+    if len(antigos) >= 7:
+        base = int(Decimal(str(median(antigos))).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+        produto["base"] = base
+        produto["queda"] = Decimal(100) * (base - produto["preco"]) / base
+    dias[fim] = min(produto["preco"], dias.get(fim, produto["preco"]))
+
+
+def chave_v1(chave):
+    """Converte a chave da versão 1 (anúncio:vendedor:catálogo:variante) para a atual."""
+    partes = chave.split(":")
+    if len(partes) == 4 and codigo(partes[0]):
+        return f"{partes[0]}:{partes[1]}:{partes[3]}"
+    return chave
+
+
+def ler_historico(caminho, hoje):
+    if not caminho.exists():
+        return {}
+    try:
+        original = json.loads(caminho.read_text(encoding="utf-8"))
+        if not isinstance(original, dict):
+            raise ValueError("formato inesperado")
+    except (ValueError, OSError) as e:
+        reserva = caminho.with_name(f"minimas.corrompido-{datetime.now(FUSO):%Y%m%d-%H%M%S}.json")
+        try:
+            caminho.replace(reserva)
+            print(f"  Aviso: histórico ilegível ({texto(e)[:60]}). Guardado em {reserva.name}; "
+                  "recomeçando do zero.")
+        except OSError:
+            raise Parar(f"Histórico ilegível e não foi possível movê-lo: {caminho}")
+        return {}
+    corte, fim = (hoje - timedelta(days=30)).isoformat(), hoje.isoformat()
+    dados = {}
+    for chave, dias in original.items():
+        destino = dados.setdefault(chave_v1(str(chave)), {})
+        for d, v in objeto(dias).items():
+            if corte <= str(d) <= fim and type(v) is int and v > 0:
+                destino[d] = min(v, destino.get(d, v))
+    return {k: v for k, v in dados.items() if v}
+
+
+# ------------------------------------------------------------------ saídas
+
+def triagem(x, args):
+    q = x["queda"]
+    if q is not None and q >= args.queda:
+        return "Priorizar"
+    if x["desconto"] is not None and x["desconto"] >= args.desconto:
+        return "Conferir desconto"
+    return "Sem base" if q is None else "Observar"
+
+
+def csv_painel(produtos, demo, plataforma):
+    buf = io.StringIO(newline="")
+    w = csv.writer(buf, delimiter=";", quoting=csv.QUOTE_NONE, lineterminator="\r\n")
+    w.writerow(COLUNAS)
+    for x in produtos:
+        w.writerow([campo(("[DEMO] " if demo else "") + x["nome"]), plataforma, reais(x["preco"]),
+                    "", "", "", "", campo(x["loja"]), "", "", "nao", "" if demo else x["link"], ""])
+    return "\ufeff" + buf.getvalue()
+
+
+def pct_txt(n):
+    return "—" if n is None else f"{n:.2f}%".replace(".", ",")
+
+
+def pagina(produtos, hora, args, motivos, plataforma, parcial):
+    linhas = []
+    for x in produtos:
+        nome = escape(x["nome"])
+        if not args.demo:
+            nome = ('<a target="_blank" rel="noopener noreferrer" href="'
+                    + escape(x["link"]) + '">' + nome + "</a>")
+        extra = []
+        if x["variantes"]:
+            extra.append("preço a partir de (varia por opção)")
+        if x["nota"] is not None:
+            extra.append(f"nota {x['nota']:.1f}".replace(".", ","))
+        if x["vendas"] is not None:
+            extra.append(f"{x['vendas']} vendidos")
+        detalhe = escape(" · ".join([x["loja"], x["id"]] + extra))
+        ganho = "—" if x["ganho"] is None else "R$ " + reais(x["ganho"])
+        if x["comissao"] is not None:
+            ganho += f"<small>{pct_txt(x['comissao'])}</small>"
+        base = "—" if x["base"] is None else "R$ " + reais(x["base"])
+        linhas.append(f"<tr><td>{nome}<small>{detalhe}</small></td><td>R$ {reais(x['preco'])}</td>"
+                      f"<td>{base}</td><td>{pct_txt(x['queda'])}</td><td>{pct_txt(x['desconto'])}</td>"
+                      f"<td>{ganho}</td><td><b>{escape(triagem(x, args))}</b></td></tr>")
+    excluidos = " · ".join(escape(k) + ": " + str(n) for k, n in motivos.items()) or "Nenhuma"
+    refresh = '<meta http-equiv="refresh" content="60">' if args.intervalo else ""
+    rotulo = ("SIMULAÇÃO • DADOS FICTÍCIOS" if args.demo else plataforma.upper() + " • REVISÃO MANUAL")
+    aviso = ('<p class="alerta">Rodada interrompida antes do fim. A lista está incompleta.</p>'
+             if parcial else "")
+    if plataforma == "Shopee":
+        nota_link = ("Os links da Shopee já são o seu link de afiliado (offerLink). O desconto é o "
+                     "anunciado pela loja e pode partir de um preço inflado: confirme no histórico.")
+    else:
+        nota_link = "Os links do Mercado Livre não são de afiliado: gere o seu antes de divulgar."
+    return ("""<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QT Radar | """ + escape(plataforma) + "</title>" + refresh + """<style>
+body{font:16px/1.5 system-ui;color:#15243b;background:#f2f5fa;margin:4% auto;padding:0 4%;max-width:1200px}
+header{border-radius:15px;background:#141b34;color:white;padding:23px}h1{margin:5px 0}strong{color:#75f3c2}
+section{overflow:auto;border-radius:14px}table{width:100%;border-collapse:collapse;background:white;min-width:820px}
+td,th{text-align:left;border-bottom:1px solid #e2e8f1;padding:13px;vertical-align:top}td:first-child{width:40%}
+th{background:#e4e9f6}a{color:#4034b4;font-weight:600}small{display:block;color:#51647e;margin-top:4px}
+b{color:#01634d}.alerta{background:#fff1d6;border-radius:10px;padding:12px}
+</style></head><body><header><strong>""" + rotulo + f"""</strong>
+<h1>QT Radar · {len(produtos)} candidatos</h1>Consulta de {hora} (Brasília). Confira a data antes de usar.</header>
+{aviso}<p>Preço sem frete ou cupom. A queda compara com a mediana das mínimas de pelo menos 7 dias
+anteriores nos últimos 30 (só com o histórico ligado). Priorizar a partir de {args.queda}% de queda.
+Nenhuma oferta está aprovada.</p>
+<section><table><thead><tr><th>Produto e loja</th><th>Preço</th><th>Mediana</th><th>Queda</th>
+<th>Desconto anunciado</th><th>Comissão estimada</th><th>Triagem</th></tr></thead>
+<tbody>{''.join(linhas)}</tbody></table></section>
+<p>Exclusões ou consultas incompletas<br>{excluidos}</p>
+<p>{escape(nota_link)} Confira produto, loja, preço entregue e cupom no carrinho, e inclua a menção
+de link de afiliado ao divulgar.</p></body></html>""")
+
+
+# ------------------------------------------------------------------ rodada
+
+def rodada(api, args):
+    agora = datetime.now(FUSO)
+    hoje, hora = agora.date(), agora.strftime("%d/%m/%Y às %H:%M")
+    shopee = args.loja == "shopee"
+    plataforma = "Shopee" if shopee else "Mercado Livre"
+    print(f"\nQT Radar {VERSAO} | {hora} | {plataforma}{' | TESTE' if args.demo else ''}")
+    pasta = args.saida.resolve() / ("Demonstracao" if args.demo else "") / (
+        "Shopee" if shopee else "MercadoLivre")
+    pasta.mkdir(parents=True, exist_ok=True)
+    caminho = pasta / "minimas.json"
+    usar_hist = args.historico and not args.demo
+    hist = ler_historico(caminho, hoje) if usar_hist else {}
+    motivos, cache, produtos, parcial = Counter(), {}, [], False
+    try:
+        (coletar_shopee if shopee else coletar_ml)(api, args, motivos, cache, produtos)
+    except Interromper as e:
+        parcial = True
+        motivos["interrompido / " + str(e)] += 1
+        print("  " + str(e))
+    demo_base = {"MLB300": 33900, "MLB301": 29900, "9001": 25990, "9002": 9290}
+    for x in produtos:
+        if args.demo:
+            base = demo_base.get(x["id"])
+            dias = {(hoje - timedelta(days=i)).isoformat(): base for i in range(1, 8)} if base else {}
+            comparar(x, dias, hoje)
+        elif usar_hist:
+            comparar(x, hist.setdefault(x["chave"], {}), hoje)
+    ordem = {"Priorizar": 0, "Conferir desconto": 1, "Observar": 2, "Sem base": 3}
+    produtos.sort(key=lambda x: (ordem[triagem(x, args)], -(x["queda"] or 0),
+                                 -(x["ganho"] or 0), x["preco"]))
+    destaques = [x for x in produtos if x["queda"] is not None and x["queda"] >= args.queda]
+    if args.demo:
+        verificar_demo(produtos, destaques, shopee)
+    # Saídas primeiro; o histórico só avança se tudo foi gravado.
+    try:
+        for nome, lote in (("Revisar", produtos), ("Priorizar", destaques)):
+            conteudo = csv_painel(lote, args.demo, plataforma)
+            if not all(len(l.split(";")) == 13 for l in conteudo.splitlines()):
+                raise Parar("Exportação inválida.")
+            gravar(pasta / (nome + ".csv"), conteudo)
+        painel = pasta / "Radar.html"
+        gravar(painel, pagina(produtos, hora, args, motivos, plataforma, parcial))
+        if usar_hist:
+            gravar(caminho, json.dumps(hist, ensure_ascii=False))
+    except PermissionError as e:
+        raise Interromper(f"Não foi possível gravar {Path(e.filename or '').name or 'um arquivo'}. "
+                          "Feche o CSV no Excel e rode de novo. O histórico não foi alterado.")
+    print(f"  {len(produtos)} para revisar. {len(destaques)} com queda relevante.")
+    for causa, n in motivos.items():
+        print(f"  {n} | {causa}")
+    print("  Painel:", painel)
+    print("  Lista para importar:", pasta / "Revisar.csv")
+    if args.demo:
+        print("  Teste concluído. Dados fictícios, links desativados.")
+    elif not usar_hist:
+        print("  Histórico desligado: sem mediana nem queda; Priorizar.csv só com o cabeçalho.")
+    if not shopee and not produtos and any("HTTP 403" in k for k in motivos):
+        raise Parar("Acesso recusado. Verifique os recursos liberados para sua aplicação.")
+    return painel
+
+
+def verificar_demo(produtos, destaques, shopee):
+    if shopee:
+        ok = ([p["id"] for p in produtos] == ["9001", "9003", "9002"]
+              and produtos[0]["base"] == 25990 and [x["id"] for x in destaques] == ["9001"]
+              and produtos[0]["ganho"] == 2199 and produtos[2]["variantes"])
+    else:
+        ok = ([p["id"] for p in produtos] == ["MLB300", "MLB301", "MLB302"]
+              and produtos[0]["base"] == 33900 and produtos[2]["queda"] is None
+              and [x["id"] for x in destaques] == ["MLB300"])
+    if not ok:
+        raise Parar("A simulação não produziu o resultado esperado.")
+
+
+# --------------------------------------------------------------- interface
+
+def ler_argumentos(argv):
+    p = argparse.ArgumentParser(description=f"QT Radar {VERSAO} | Shopee e Mercado Livre")
+    p.add_argument("--loja", choices=("shopee", "mercadolivre"), default="shopee")
+    p.add_argument("--demo", action="store_true", help="Teste sem credenciais nem rede.")
+    p.add_argument("--abrir", action="store_true", help="Abre o relatório no navegador.")
+    p.add_argument("--tema", action="append", help="Palavra-chave (Shopee) ou título para achar a categoria (ML). Pode repetir.")
+    p.add_argument("--categoria", action="append", help="ML: código MLB da categoria. Pode repetir.")
+    p.add_argument("--item", action="append", help="Shopee: itemId. ML: anúncio MLB sem hífen. Pode repetir.")
+    p.add_argument("--limite", type=int, default=20, help="Itens por tema (Shopee 1-50, ML 1-20).")
+    p.add_argument("--ordem", choices=sorted(ORDENS), default="vendidos", help="Shopee: ordem da busca.")
+    p.add_argument("--intervalo", type=int, default=0, help="Minutos entre rodadas (5-1440). Zero roda uma vez.")
+    p.add_argument("--piso", default="50", help="Preço mínimo em reais. Padrão R$ 50.")
+    p.add_argument("--nota", default="4.5", help="Shopee: nota mínima da loja/produto. Padrão 4,5.")
+    p.add_argument("--vendas", type=int, default=50, help="Shopee: vendas mínimas. Padrão 50.")
+    p.add_argument("--desconto", type=int, default=30, help="Desconto anunciado para 'Conferir'. Padrão 30.")
+    p.add_argument("--bloquear", action="append", default=[], help="ID de vendedor (ML) ou item (Shopee) a excluir.")
+    p.add_argument("--lideres", action="store_true", help="ML: inclui MercadoLíder Gold/Platinum.")
+    p.add_argument("--historico", action="store_true", help="Guarda mínimas diárias locais (30 dias).")
+    p.add_argument("--queda", type=int, default=10, help="Queda %% para priorizar. Padrão 10.")
+    p.add_argument("--saida", type=Path, default=pasta_base() / "Resultados_QT", help="Pasta de resultados.")
+    args = p.parse_args(argv)
+    maximo = 50 if args.loja == "shopee" else 20
+    if not 1 <= args.limite <= maximo:
+        p.error(f"Use --limite de 1 a {maximo} para {args.loja}.")
+    if not 1 <= args.queda <= 100 or not 1 <= args.desconto <= 99 or args.vendas < 0:
+        p.error("Use --queda de 1 a 100, --desconto de 1 a 99 e --vendas a partir de 0.")
+    if args.intervalo and not 5 <= args.intervalo <= 1440:
+        p.error("Escolha de 5 a 1440 minutos, ou 0 para uma única rodada.")
+    if args.loja == "mercadolivre":
+        args.categoria = [str(v).upper() for v in (args.categoria or [])]
+        args.item = [str(v).upper() for v in (args.item or [])]
+        if any(not codigo(v) for v in args.categoria + args.item):
+            p.error("Use IDs como MLB123456, sem hífen.")
+    else:
+        if args.categoria:
+            p.error("--categoria é só para o Mercado Livre. Na Shopee use --tema.")
+        if any(not numero(v) for v in (args.item or [])):
+            p.error("Na Shopee, --item aceita só o número do itemId.")
+    if any(not numero(v) for v in args.bloquear):
+        p.error("Informe apenas números em --bloquear.")
+    args.piso = piso_centavos(args.piso)
+    if args.piso is None:
+        p.error("Preço mínimo inválido. Use 50 ou 49,90.")
+    args.nota = decimal(args.nota)
+    if args.nota is None or not 0 <= args.nota <= 5:
+        p.error("Nota mínima de 0 a 5.")
+    if args.demo:
+        args.categoria, args.item, args.tema, args.bloquear = [], [], ["Teste"], []
+        args.piso, args.queda, args.intervalo, args.lideres = 5000, 10, 0, False
+        args.nota, args.vendas, args.desconto = Decimal("4.5"), 50, 30
+        if args.loja == "mercadolivre":
+            args.piso = 0
+    return args
+
+
+def credencial(env, pergunta, oculto):
+    v = os.environ.get(env, "").strip()
+    if v:
+        return v
+    if not sys.stdin or not sys.stdin.isatty():
+        raise Parar(f"Forneça {env} no ambiente ou use --demo.")
+    return (getpass(pergunta) if oculto else input(pergunta)).strip()
+
+
+def criar_api(args):
+    if args.demo:
+        return shopee_simular if args.loja == "shopee" else ml_simular
+    if args.loja == "shopee":
+        app_id = credencial("SHOPEE_APP_ID", "AppID da Shopee (painel de afiliados > Open API): ", False)
+        segredo = credencial("SHOPEE_APP_SECRET", "Senha da API da Shopee (não aparece ao digitar): ", True)
+        return Shopee(app_id, segredo)
+    token = credencial("ML_ACCESS_TOKEN", "Access token OAuth do Mercado Livre (oculto): ", True)
+    return MercadoLivre(token)
+
+
+def menu():
+    """Perguntas simples para quem abre o .exe com dois cliques."""
+    print(f"QT Radar {VERSAO} | caçador de ofertas (somente leitura)\n")
+    print("  1) Teste com dados fictícios - Shopee")
+    print("  2) Teste com dados fictícios - Mercado Livre")
+    print("  3) Buscar ofertas na Shopee")
+    print("  4) Buscar ofertas no Mercado Livre")
+    print("  0) Sair\n")
+    escolha = input("Escolha e tecle Enter: ").strip()
+    if escolha == "1":
+        return ["--demo", "--loja", "shopee", "--abrir"]
+    if escolha == "2":
+        return ["--demo", "--loja", "mercadolivre", "--abrir"]
+    if escolha not in ("3", "4"):
+        return None
+    loja = "shopee" if escolha == "3" else "mercadolivre"
+    padrao = SHOPEE_TEMAS if loja == "shopee" else ML_TEMAS
+    print("\nTemas separados por vírgula. Enter usa: " + ", ".join(padrao))
+    temas = [t.strip() for t in input("Temas: ").split(",") if t.strip()] or list(padrao)
+    hist = input("Guardar histórico de preços por 30 dias para medir quedas? (s/N): ").strip().lower()
+    argv = ["--loja", loja, "--abrir"]
+    for t in temas:
+        argv += ["--tema", t]
+    if hist.startswith("s"):
+        argv.append("--historico")
+    return argv
+
+
+def configurar_saida():
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
+
+def principal(argv=None):
+    configurar_saida()
+    argv = sys.argv[1:] if argv is None else argv
+    interativo = not argv and sys.stdin is not None and sys.stdin.isatty()
+    codigo_saida = 0
+    try:
+        if interativo:
+            argv = menu()
+            if argv is None:
+                return 0
+        args = ler_argumentos(argv)
+        api = criar_api(args)
+        while True:
+            try:
+                painel = rodada(api, args)
+                if args.abrir:
+                    webbrowser.open(painel.as_uri())
+                    args.abrir = False
+            except Interromper as e:
+                print("  " + str(e))
+                if not args.intervalo:
+                    codigo_saida = 1
+            if not args.intervalo:
+                break
+            print(f"  Próxima consulta em {args.intervalo} minutos. Ctrl+C para parar.", flush=True)
+            time.sleep(args.intervalo * 60)
+    except KeyboardInterrupt:
+        print("\nConsulta interrompida.")
+    except (Parar, EOFError, OSError, ValueError, csv.Error) as e:
+        print("Consulta interrompida:", e, file=sys.stderr)
+        print("Antes de usar resultados anteriores, confira a data do relatório.", file=sys.stderr)
+        codigo_saida = 1
+    if interativo:
+        try:
+            input("\nTecle Enter para fechar.")
+        except (EOFError, KeyboardInterrupt):
+            pass
+    return codigo_saida
+
+
+if __name__ == "__main__":
+    sys.exit(principal())

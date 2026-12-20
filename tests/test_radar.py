@@ -1,0 +1,207 @@
+"""Testes do QT Radar. Rodar com: python -m unittest discover -s tests -v"""
+import hashlib
+import io
+import json
+from contextlib import redirect_stdout
+from datetime import date, timedelta
+from decimal import Decimal
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import qt_radar as qt  # noqa: E402
+
+
+def rodar(argv):
+    with redirect_stdout(io.StringIO()) as out:
+        args = qt.ler_argumentos(argv)
+        painel = qt.rodada(qt.criar_api(args), args)
+    return painel, out.getvalue()
+
+
+class Resposta:
+    def __init__(self, corpo):
+        self.corpo = corpo
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self):
+        return self.corpo
+
+
+class Demo(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.saida = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_demo_shopee(self):
+        painel, out = rodar(["--demo", "--loja", "shopee", "--saida", str(self.saida)])
+        self.assertIn("3 para revisar. 1 com queda relevante.", out)
+        html = painel.read_text(encoding="utf-8")
+        self.assertIn("Air fryer fictícia 4 L", html)
+        self.assertIn("R$ 21,99", html)          # comissão de 10% sobre R$ 219,90
+        self.assertIn("15,39%", html)            # queda sobre a mediana R$ 259,90
+        self.assertIn("Conferir desconto", html)
+        self.assertNotIn("s.shopee.com.br/demo", html)  # demo sem links
+        prior = (painel.parent / "Priorizar.csv").read_text(encoding="utf-8")
+        self.assertEqual(len(prior.strip().splitlines()), 2)
+
+    def test_demo_mercado_livre(self):
+        painel, out = rodar(["--demo", "--loja", "mercadolivre", "--saida", str(self.saida)])
+        self.assertIn("5 anúncios distintos", out)
+        self.assertIn("3 para revisar. 1 com queda relevante.", out)
+        html = painel.read_text(encoding="utf-8")
+        self.assertIn("R$ 339,00", html)
+        self.assertIn("26,55%", html)
+        self.assertLess(html.index("Fritadeira"), html.index("Cafeteira"))
+
+    def test_csv_formato(self):
+        painel, _ = rodar(["--demo", "--saida", str(self.saida)])
+        bruto = (painel.parent / "Revisar.csv").read_bytes()
+        self.assertTrue(bruto.startswith("\ufeff".encode("utf-8")))
+        linhas = bruto.decode("utf-8-sig").split("\r\n")[:-1]
+        self.assertEqual(len(linhas), 4)
+        self.assertTrue(all(len(l.split(";")) == 13 for l in linhas))
+        self.assertEqual(list(self.saida.rglob(".tmp_*")), [])
+
+
+class Shopee(unittest.TestCase):
+    def test_assinatura_e_requisicao(self):
+        api = qt.Shopee("18000000001", "SEGREDO-FALSO-123")
+        api.pausa = 0
+        enviado = {}
+
+        def abrir(req, timeout):
+            enviado["req"] = req
+            return Resposta(json.dumps({"data": qt.shopee_simular("")}).encode())
+
+        api.http = mock.Mock(open=abrir)
+        with mock.patch.object(qt.time, "time", return_value=1766232000):
+            dados = api(qt.shopee_query('keyword:"air fryer"', qt.SHOPEE_CAMPOS))
+        self.assertEqual(len(dados["productOfferV2"]["nodes"]), 6)
+        req = enviado["req"]
+        self.assertEqual(req.full_url, "https://open-api.affiliate.shopee.com.br/graphql")
+        self.assertEqual(req.get_method(), "POST")
+        corpo = req.data.decode()
+        esperado = hashlib.sha256(("18000000001" + "1766232000" + corpo + "SEGREDO-FALSO-123")
+                                  .encode()).hexdigest()
+        self.assertEqual(req.get_header("Authorization"),
+                         f"SHA256 Credential=18000000001, Timestamp=1766232000, Signature={esperado}")
+        self.assertNotIn("SEGREDO", corpo)
+        self.assertNotIn("SEGREDO", req.full_url)
+        self.assertIn("commissionRate", json.loads(corpo)["query"])
+
+    def respostas(self, *bodies):
+        api = qt.Shopee("18000000001", "x")
+        api.pausa = 0
+        fila = [json.dumps(b).encode() for b in bodies]
+        api.http = mock.Mock(open=lambda req, timeout: Resposta(fila.pop(0)))
+        return api
+
+    def test_acesso_recusado_para(self):
+        api = self.respostas({"errors": [{"message": "Invalid Signature", "extensions": {"code": 10020}}]})
+        with self.assertRaises(qt.Parar):
+            api("{x}")
+
+    def test_limite_espera_e_repete(self):
+        api = self.respostas({"errors": [{"message": "rate limit", "extensions": {"code": 10030}}]},
+                             {"data": {"ok": 1}})
+        with mock.patch.object(qt.time, "sleep"), redirect_stdout(io.StringIO()):
+            self.assertEqual(api("{x}"), {"ok": 1})
+
+    def test_campos_recusados_repete_com_basicos(self):
+        api = self.respostas(
+            {"errors": [{"message": "Cannot query field 'commission'", "extensions": {"code": 10010}}]},
+            {"data": {"productOfferV2": {"nodes": [{"itemId": 1}]}}})
+        estado = {}
+        with redirect_stdout(io.StringIO()):
+            nodes = qt.shopee_nodes(api, 'keyword:"x"', estado)
+        self.assertEqual(nodes, [{"itemId": 1}])
+        self.assertEqual(estado["campos"], qt.SHOPEE_CAMPOS_BASE)
+
+    def test_credenciais_invalidas(self):
+        for app, seg in (("abc", "x"), ("18000000001", ""), ("18000000001", "com espaco")):
+            with self.assertRaises(qt.Parar):
+                qt.Shopee(app, seg)
+
+    def test_link_shopee(self):
+        self.assertTrue(qt.link_shopee("https://s.shopee.com.br/AbC123"))
+        self.assertTrue(qt.link_shopee("https://shopee.com.br/produto-i.1.2?af=1"))
+        for ruim in ("http://s.shopee.com.br/a", "https://shopee.com.br.evil.com/a",
+                     "https://evil.com/shopee.com.br", 'https://s.shopee.com.br/a"onload=1', ""):
+            self.assertEqual(qt.link_shopee(ruim), "", ruim)
+
+    def test_comissao(self):
+        self.assertEqual(qt.comissao_pct("0.08"), Decimal("8.00"))
+        self.assertEqual(qt.comissao_pct("8"), Decimal("8"))
+        self.assertIsNone(qt.comissao_pct("abc"))
+
+
+class Robustez(unittest.TestCase):
+    def test_historico_corrompido_vai_para_reserva(self):
+        with tempfile.TemporaryDirectory() as d:
+            caminho = Path(d) / "minimas.json"
+            caminho.write_text("", encoding="utf-8")
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(qt.ler_historico(caminho, date(2026, 12, 20)), {})
+            self.assertFalse(caminho.exists())
+            self.assertEqual(len(list(Path(d).glob("minimas.corrompido-*.json"))), 1)
+
+    def test_historico_v1_convertido(self):
+        hoje = date(2026, 12, 20)
+        ontem = (hoje - timedelta(days=1)).isoformat()
+        with tempfile.TemporaryDirectory() as d:
+            caminho = Path(d) / "minimas.json"
+            caminho.write_text(json.dumps({"MLB1:9:MLB77:-": {ontem: 500},
+                                           "MLB1:9:-:-": {ontem: 450}}), encoding="utf-8")
+            self.assertEqual(qt.ler_historico(caminho, hoje), {"MLB1:9:-": {ontem: 450}})
+
+    def test_falha_de_rede_pula_item_e_depois_interrompe(self):
+        api = qt.MercadoLivre("TOKEN")
+        api.pausa = 0
+        api.http = mock.Mock(open=mock.Mock(side_effect=qt.err.URLError("off")))
+        with mock.patch.object(qt.time, "sleep"):
+            for _ in range(2):
+                with self.assertRaises(qt.SemDados):
+                    api("/items/MLB1")
+            with self.assertRaises(qt.Interromper):
+                api("/items/MLB1")
+
+    def test_piso_aceita_zeros(self):
+        for zero in ("0", "0.0", "00", "0,00"):
+            self.assertEqual(qt.piso_centavos(zero), 0)
+        self.assertEqual(qt.piso_centavos("49,90"), 4990)
+        self.assertIsNone(qt.piso_centavos("-1"))
+
+    def test_campo_protege_formula(self):
+        self.assertEqual(qt.campo("=HYPERLINK(1)"), "'=HYPERLINK(1)")
+        self.assertEqual(qt.campo('a;b"c\x07'), "a,b'c")
+
+    def test_pasta_do_exe(self):
+        with mock.patch.object(qt.sys, "frozen", True, create=True), \
+             mock.patch.object(qt.sys, "executable", str(Path(tempfile.gettempdir()) / "QT_Radar.exe")):
+            self.assertEqual(qt.pasta_base(), Path(tempfile.gettempdir()).resolve())
+
+    def test_argumentos(self):
+        with redirect_stdout(io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            for ruim in (["--limite", "0"], ["--loja", "mercadolivre", "--limite", "30"],
+                         ["--intervalo", "2"], ["--categoria", "MLB1"], ["--item", "abc"],
+                         ["--loja", "mercadolivre", "--categoria", "123"]):
+                with self.assertRaises(SystemExit, msg=ruim):
+                    qt.ler_argumentos(ruim)
+        args = qt.ler_argumentos(["--loja", "mercadolivre", "--item", "mlb123"])
+        self.assertEqual(args.item, ["MLB123"])
+
+
+if __name__ == "__main__":
+    unittest.main()

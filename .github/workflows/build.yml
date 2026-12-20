@@ -1,0 +1,59 @@
+name: Gerar QT_Radar.exe
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Testes
+        run: python -m unittest discover -s tests -v
+
+      - name: Instalar PyInstaller
+        run: python -m pip install "pyinstaller>=6.10,<7"
+
+      - name: Gerar o executável
+        run: pyinstaller --onefile --console --clean --name QT_Radar qt_radar.py
+
+      - name: Testar o executável (modo demonstração)
+        shell: pwsh
+        run: |
+          $saida = Join-Path $env:RUNNER_TEMP "qt"
+          .\dist\QT_Radar.exe --demo --loja shopee --saida $saida
+          if ($LASTEXITCODE -ne 0) { throw "Demo Shopee falhou" }
+          .\dist\QT_Radar.exe --demo --loja mercadolivre --saida $saida
+          if ($LASTEXITCODE -ne 0) { throw "Demo Mercado Livre falhou" }
+          foreach ($loja in "Shopee", "MercadoLivre") {
+            if (-not (Test-Path (Join-Path $saida "Demonstracao\$loja\Radar.html"))) { throw "Sem relatório $loja" }
+          }
+          (Get-FileHash .\dist\QT_Radar.exe -Algorithm SHA256).Hash | Out-File -Encoding ascii dist\SHA256.txt
+          Get-Content dist\SHA256.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QT_Radar
+          path: |
+            dist/QT_Radar.exe
+            dist/SHA256.txt
+
+      - name: Publicar para download
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $hash = Get-Content dist\SHA256.txt
+          $tag = "v2.0.${{ github.run_number }}"
+          gh release create $tag dist\QT_Radar.exe --title "QT Radar 2.0 (build ${{ github.run_number }})" --notes "Baixe o QT_Radar.exe e abra com dois cliques. SHA256: $hash. Instruções no README."
