@@ -203,5 +203,64 @@ class Robustez(unittest.TestCase):
         self.assertEqual(args.item, ["MLB123"])
 
 
+class Credenciais(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = mock.patch.dict(qt.os.environ, {"APPDATA": self.tmp.name})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def test_asteriscos_apagar_e_colar(self):
+        teclas = iter(list("ab") + ["\x08", "\xe0", "K"] + list("XYZ") + ["\r"])
+        tela = []
+        lido = qt.ler_com_asteriscos("Senha: ", lambda: next(teclas), tela.append)
+        self.assertEqual(lido, "aXYZ")
+        self.assertNotIn("X", "".join(tela[1:]))
+        self.assertEqual("".join(tela).count("*"), 5)
+
+    def test_ctrl_c(self):
+        with self.assertRaises(KeyboardInterrupt):
+            qt.ler_com_asteriscos("", lambda: "\x03", lambda t: None)
+
+    def test_cofre_ida_e_volta(self):
+        inverter = lambda b: b[::-1]
+        caminho = qt.cofre_gravar("18000000001", "SEGREDO", proteger=inverter)
+        self.assertNotIn(b"SEGREDO", caminho.read_bytes())
+        self.assertEqual(qt.cofre_ler(desproteger=inverter), ("18000000001", "SEGREDO"))
+        self.assertTrue(qt.cofre_apagar())
+        self.assertIsNone(qt.cofre_ler(desproteger=inverter))
+
+    def test_salva_so_depois_de_funcionar(self):
+        api = qt.Shopee("18000000001", "x")
+        api.pausa, api.salvar = 0, True
+        fila = [json.dumps({"errors": [{"message": "x", "extensions": {"code": 10020}}]}).encode(),
+                json.dumps({"data": {"ok": 1}}).encode()]
+        api.http = mock.Mock(open=lambda req, timeout: Resposta(fila.pop(0)))
+        with mock.patch.object(qt, "cofre_gravar") as gravar, redirect_stdout(io.StringIO()):
+            with self.assertRaises(qt.Parar):
+                api("{x}")
+            gravar.assert_not_called()
+            api("{x}")
+            gravar.assert_called_once_with("18000000001", "x")
+
+    def test_dica_quando_senha_salva_foi_trocada(self):
+        api = qt.Shopee("18000000001", "x")
+        api.pausa, api.origem = 0, "salvo"
+        corpo = json.dumps({"errors": [{"message": "x", "extensions": {"code": 10020}}]}).encode()
+        api.http = mock.Mock(open=lambda req, timeout: Resposta(corpo))
+        with self.assertRaises(qt.Parar) as ctx:
+            api("{x}")
+        self.assertIn("opção 5", str(ctx.exception))
+
+    @unittest.skipUnless(qt.os.name == "nt", "proteção do Windows")
+    def test_dpapi_real(self):
+        caminho = qt.cofre_gravar("18000000001", "SEGREDO-WINDOWS")
+        self.assertNotIn(b"SEGREDO-WINDOWS", caminho.read_bytes())
+        self.assertEqual(qt.cofre_ler(), ("18000000001", "SEGREDO-WINDOWS"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -15,11 +15,11 @@ O robô só consulta. Ele não posta, não compra e não envia mensagens.
 
 No painel de afiliados da Shopee, abra **Open API** e copie o **AppID** e a **Senha**.
 
-- O programa pede as duas na hora. A senha não aparece enquanto você digita e não é gravada em nenhum arquivo.
-- Nunca mande a senha por chat, e-mail ou print. Se ela vazar, clique em **Redefinir** no painel e use a nova.
-- Se der "acesso recusado", confira AppID, senha (a nova, se redefiniu) e se o relógio do computador está certo.
-
-Para não digitar sempre, dá para definir as variáveis de ambiente `SHOPEE_APP_ID` e `SHOPEE_APP_SECRET` só no seu usuário do Windows. Faça isso apenas num computador que só você usa.
+- Na primeira busca (opção 3), o programa pede os dois. Para colar, clique com o **botão direito** dentro da janela preta. A senha aparece como `*****`.
+- Responda **S** em "Guardar neste computador". Depois da primeira busca que funcionar, o AppID e a senha ficam guardados com a proteção do Windows, só para o seu usuário neste computador. Nas próximas vezes o programa não pede mais.
+- Ficam em `%APPDATA%\QT Radar\shopee.dat`, fora da pasta de resultados. Copiar esse arquivo para outro computador não funciona.
+- Se trocar a senha na Shopee (botão **Redefinir**), use a opção **5** do menu para apagar a antiga e digite a nova na próxima busca.
+- Nunca mande a senha por chat, e-mail ou print.
 
 ## Mercado Livre
 

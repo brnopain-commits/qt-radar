@@ -267,6 +267,7 @@ class Shopee(Cliente):
         if not segredo or not segredo.isascii() or any(c.isspace() for c in segredo):
             raise Parar("Senha da API ausente ou inválida.")
         self.app_id, self.segredo = app_id, segredo
+        self.origem, self.salvar = "digitado", False
 
     def assinar(self, payload, ts):
         fator = self.app_id + ts + payload + self.segredo
@@ -288,6 +289,14 @@ class Shopee(Cliente):
                 raise SemDados("resposta inválida da Shopee")
             erros = lista(objeto(dados).get("errors"))
             if not erros:
+                if self.salvar:
+                    self.salvar = False
+                    try:
+                        cofre_gravar(self.app_id, self.segredo)
+                        print("  AppID e senha guardados com proteção do Windows. "
+                              "Na próxima vez não será preciso digitar.")
+                    except OSError:
+                        print("  Não foi possível guardar as credenciais; digite de novo na próxima vez.")
                 return objeto(objeto(dados).get("data"))
             primeiro = objeto(erros[0])
             cod = str(objeto(primeiro.get("extensions")).get("code") or "")
@@ -296,8 +305,10 @@ class Shopee(Cliente):
                 self.limite(tentativa)
                 continue
             if cod in SHOPEE_ACESSO:
+                dica = (" Se você redefiniu a senha, use a opção 5 do menu para apagar a antiga."
+                        if self.origem == "salvo" else "")
                 raise Parar(f"A Shopee recusou o acesso (código {cod}). Confira AppID e senha "
-                            "(se redefiniu a senha, use a nova) e o relógio do computador.")
+                            "e o relógio do computador." + dica)
             if cod == "10010" or "cannot query field" in msg.lower():
                 raise ErroCampos(f"campos recusados: {msg}")
             raise SemDados(f"Shopee {cod or 'erro'}: {msg}")
@@ -773,6 +784,109 @@ def verificar_demo(produtos, destaques, shopee):
         raise Parar("A simulação não produziu o resultado esperado.")
 
 
+# ------------------------------------------------- credenciais no computador
+
+def caminho_cofre():
+    base = os.environ.get("APPDATA")
+    return Path(base) / "QT Radar" / "shopee.dat" if base else None
+
+
+def _dpapi(protegendo, dados):
+    """Proteção do Windows (DPAPI): só o mesmo usuário, no mesmo computador, abre o arquivo."""
+    import ctypes
+    from ctypes import wintypes
+
+    class BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    def blob(b):
+        buf = ctypes.create_string_buffer(b, len(b))
+        return BLOB(len(b), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), buf
+
+    crypt32, kernel32 = ctypes.windll.crypt32, ctypes.windll.kernel32
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    entrada, _b1 = blob(dados)
+    entropia, _b2 = blob(b"QT-Radar-2")
+    saida = BLOB()
+    funcao = crypt32.CryptProtectData if protegendo else crypt32.CryptUnprotectData
+    ok = funcao(ctypes.byref(entrada), None, ctypes.byref(entropia), None, None,
+                0x1, ctypes.byref(saida))  # 0x1 = sem janelas do sistema
+    if not ok:
+        raise OSError("proteção do Windows indisponível")
+    try:
+        return ctypes.string_at(saida.pbData, saida.cbData)
+    finally:
+        kernel32.LocalFree(ctypes.cast(saida.pbData, ctypes.c_void_p))
+
+
+def cofre_disponivel():
+    return os.name == "nt" and caminho_cofre() is not None
+
+
+def cofre_ler(desproteger=None):
+    caminho = caminho_cofre()
+    if not caminho or not caminho.exists():
+        return None
+    try:
+        bruto = (desproteger or (lambda b: _dpapi(False, b)))(caminho.read_bytes())
+        d = json.loads(bruto.decode("utf-8"))
+        return str(d["app_id"]), str(d["segredo"])
+    except (OSError, ValueError, KeyError, TypeError):
+        print("  Credenciais salvas ilegíveis. Digite de novo.")
+        return None
+
+
+def cofre_gravar(app_id, segredo, proteger=None):
+    caminho = caminho_cofre()
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    dados = json.dumps({"app_id": app_id, "segredo": segredo}).encode("utf-8")
+    caminho.write_bytes((proteger or (lambda b: _dpapi(True, b)))(dados))
+    return caminho
+
+
+def cofre_apagar():
+    caminho = caminho_cofre()
+    if caminho and caminho.exists():
+        caminho.unlink()
+        return True
+    return False
+
+
+def ler_com_asteriscos(pergunta, getwch, escrever):
+    """Leitura que mostra * a cada caractere. Aceita colar com o botão direito."""
+    escrever(pergunta)
+    chars = []
+    while True:
+        c = getwch()
+        if c in ("\r", "\n"):
+            escrever("\n")
+            return "".join(chars)
+        if c == "\x03":
+            raise KeyboardInterrupt
+        if c in ("\x00", "\xe0"):
+            getwch()  # tecla especial (setas, F1...): ignora
+            continue
+        if c == "\x08":
+            if chars:
+                chars.pop()
+                escrever("\b \b")
+            continue
+        if c.isprintable():
+            chars.append(c)
+            escrever("*")
+
+
+def ler_oculto(pergunta):
+    if os.name == "nt":
+        import msvcrt
+
+        def escrever(t):
+            sys.stdout.write(t)
+            sys.stdout.flush()
+        return ler_com_asteriscos(pergunta, msvcrt.getwch, escrever)
+    return getpass(pergunta)
+
+
 # --------------------------------------------------------------- interface
 
 def ler_argumentos(argv):
@@ -836,16 +950,34 @@ def credencial(env, pergunta, oculto):
         return v
     if not sys.stdin or not sys.stdin.isatty():
         raise Parar(f"Forneça {env} no ambiente ou use --demo.")
-    return (getpass(pergunta) if oculto else input(pergunta)).strip()
+    return (ler_oculto(pergunta) if oculto else input(pergunta)).strip()
 
 
 def criar_api(args):
     if args.demo:
         return shopee_simular if args.loja == "shopee" else ml_simular
     if args.loja == "shopee":
-        app_id = credencial("SHOPEE_APP_ID", "AppID da Shopee (painel de afiliados > Open API): ", False)
-        segredo = credencial("SHOPEE_APP_SECRET", "Senha da API da Shopee (não aparece ao digitar): ", True)
-        return Shopee(app_id, segredo)
+        app_id = os.environ.get("SHOPEE_APP_ID", "").strip()
+        segredo = os.environ.get("SHOPEE_APP_SECRET", "").strip()
+        origem = "ambiente"
+        if not (app_id and segredo) and cofre_disponivel():
+            salvo = cofre_ler()
+            if salvo:
+                app_id, segredo = salvo
+                origem = "salvo"
+                print("Usando o AppID e a senha salvos neste computador.")
+        if not (app_id and segredo):
+            origem = "digitado"
+            print("\nCopie o AppID e a Senha em: painel de afiliados da Shopee > Open API.")
+            print("Para colar aqui, clique com o botão direito dentro desta janela.\n")
+            app_id = credencial("SHOPEE_APP_ID", "AppID: ", False)
+            segredo = credencial("SHOPEE_APP_SECRET", "Senha (aparece como *****): ", True)
+        api = Shopee(app_id, segredo)
+        api.origem = origem
+        if origem == "digitado" and cofre_disponivel() and sys.stdin.isatty():
+            r = input("Guardar neste computador para não digitar de novo? (S/n): ").strip().lower()
+            api.salvar = not r.startswith("n")
+        return api
     token = credencial("ML_ACCESS_TOKEN", "Access token OAuth do Mercado Livre (oculto): ", True)
     return MercadoLivre(token)
 
@@ -857,8 +989,13 @@ def menu():
     print("  2) Teste com dados fictícios - Mercado Livre")
     print("  3) Buscar ofertas na Shopee")
     print("  4) Buscar ofertas no Mercado Livre")
+    if cofre_disponivel():
+        print("  5) Apagar o AppID e a senha da Shopee salvos neste computador")
     print("  0) Sair\n")
     escolha = input("Escolha e tecle Enter: ").strip()
+    if escolha == "5":
+        print("Credenciais apagadas." if cofre_apagar() else "Não havia credenciais salvas.")
+        return None
     if escolha == "1":
         return ["--demo", "--loja", "shopee", "--abrir"]
     if escolha == "2":
@@ -886,6 +1023,25 @@ def configurar_saida():
             pass
 
 
+def executar(argv):
+    args = ler_argumentos(argv)
+    api = criar_api(args)
+    while True:
+        try:
+            painel = rodada(api, args)
+            if args.abrir:
+                webbrowser.open(painel.as_uri())
+                args.abrir = False
+        except Interromper as e:
+            print("  " + str(e))
+            if not args.intervalo:
+                raise Parar("Rodada incompleta.")
+        if not args.intervalo:
+            return
+        print(f"  Próxima consulta em {args.intervalo} minutos. Ctrl+C para parar.", flush=True)
+        time.sleep(args.intervalo * 60)
+
+
 def principal(argv=None):
     configurar_saida()
     argv = sys.argv[1:] if argv is None else argv
@@ -894,24 +1050,8 @@ def principal(argv=None):
     try:
         if interativo:
             argv = menu()
-            if argv is None:
-                return 0
-        args = ler_argumentos(argv)
-        api = criar_api(args)
-        while True:
-            try:
-                painel = rodada(api, args)
-                if args.abrir:
-                    webbrowser.open(painel.as_uri())
-                    args.abrir = False
-            except Interromper as e:
-                print("  " + str(e))
-                if not args.intervalo:
-                    codigo_saida = 1
-            if not args.intervalo:
-                break
-            print(f"  Próxima consulta em {args.intervalo} minutos. Ctrl+C para parar.", flush=True)
-            time.sleep(args.intervalo * 60)
+        if argv is not None:
+            executar(argv)
     except KeyboardInterrupt:
         print("\nConsulta interrompida.")
     except (Parar, EOFError, OSError, ValueError, csv.Error) as e:
