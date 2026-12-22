@@ -1501,6 +1501,11 @@ def _requisicoes(api):
     return n if type(n) is int else 0
 
 
+def _chave_da_pasta(pasta):
+    """No Windows a mesma pasta tem dois nomes (C:\\Users\\BRUNOS~1 e o completo): a conta é uma só."""
+    return str(Path(pasta).resolve())
+
+
 def _ler_ciclo(pasta, t):
     try:
         dados = ler_json(pasta / CICLO_ARQUIVO)
@@ -1509,7 +1514,7 @@ def _ler_ciclo(pasta, t):
     except OSError:
         raise ErroArquivo("Não foi possível ler o andamento do radar agora.") from None
     estado = ciclo.carregar(dados, t)
-    for quando, n in _gasto_sem_registro.get(str(pasta), ()):
+    for quando, n in _gasto_sem_registro.get(_chave_da_pasta(pasta), ()):
         if t - quando < ciclo.HORA:
             ciclo.anotar_gasto(estado, n, min(quando, t))
             estado["ultima"] = max(estado["ultima"] or 0, min(quando, t))
@@ -1519,12 +1524,12 @@ def _ler_ciclo(pasta, t):
 def _gravar_ciclo(pasta, estado):
     pasta.mkdir(parents=True, exist_ok=True)
     gravar(pasta / CICLO_ARQUIVO, json.dumps(estado, ensure_ascii=False, separators=(",", ":")))
-    _gasto_sem_registro.pop(str(pasta), None)
+    _gasto_sem_registro.pop(_chave_da_pasta(pasta), None)
 
 
 def _lembrar_gasto(pasta, requisicoes, t):
     if requisicoes > 0:
-        _gasto_sem_registro.setdefault(str(pasta), []).append((t, requisicoes))
+        _gasto_sem_registro.setdefault(_chave_da_pasta(pasta), []).append((t, requisicoes))
 
 
 def _somar_gasto(pasta, requisicoes, gravando=True):

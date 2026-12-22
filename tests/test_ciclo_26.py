@@ -1030,6 +1030,18 @@ class Consumo(Base):
         estado = qt._ler_ciclo(self.pasta, datetime.now(qt.FUSO).timestamp())
         self.assertEqual(sum(n for _, n in estado["gastos"]), len(api.consultas))
 
+    def test_gasto_sem_registro_e_o_mesmo_com_outro_nome_da_pasta(self):
+        atalho = self.raiz / "atalho"
+        try:
+            atalho.symlink_to(self.pasta, target_is_directory=True)
+        except OSError:
+            self.skipTest("sem permissão para criar atalho de pasta")
+        t = datetime.now(qt.FUSO).timestamp()
+        qt._lembrar_gasto(atalho, 7, t)
+        self.assertEqual([n for _, n in qt._ler_ciclo(self.pasta, t)["gastos"]], [7])
+        qt._gravar_ciclo(self.pasta, qt._ler_ciclo(self.pasta, t))
+        self.assertEqual([n for _, n in qt._ler_ciclo(atalho, t)["gastos"]], [7])
+
     def test_busca_comum_continua_insistindo(self):
         api = Loja()
         api.erro = "10030"
