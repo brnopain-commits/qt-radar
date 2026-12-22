@@ -1,4 +1,4 @@
-﻿QT Radar 2.6.0
+﻿QT Radar 2.7.0
 Windows x64. Python 3.12, Qt e PySide6 Essentials 6.10.3, PyInstaller 6.16.0. Versões e hashes em tools/build-windows.lock.
 
 O que a compilação exige antes de entregar o QT_Radar.exe

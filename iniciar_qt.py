@@ -37,6 +37,7 @@ def testar_pecas():
 
     try:
         import ciclo  # noqa: F401 - usado pelo motor; aqui só importa estar no pacote
+        import dupla  # noqa: F401 - idem
         import fotos
         import mensagem
     except ImportError:

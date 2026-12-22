@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import dupla as modulo_dupla
 import execucao_qt
 import fotos as modulo_fotos
 import mensagem
@@ -126,7 +127,7 @@ def quando_txt(quando, agora):
 def idade_txt(visto, agora, postado=""):
     """"visto há 12 min". O segundo pedaço só aparece em Resultados, para quem já foi postado."""
     if postado:
-        return "   ·   ".join(filter(None, (idade_txt(visto, agora), f"você postou em {postado}")))
+        return "   ·   ".join(filter(None, (idade_txt(visto, agora), postado)))
     quando = instante(visto)
     if quando is None:
         return ""
@@ -310,7 +311,7 @@ def fechar_dialogo(tela, dialog, botao_ok):
 class Radar(QWidget):
     encerrada = Signal()    # janela fechada e nenhuma consulta em curso: o processo pode sair
 
-    def __init__(self, pasta=None, isolado=False, vigia=None, fotos=None):
+    def __init__(self, pasta=None, isolado=False, vigia=None, fotos=None, dupla=None):
         super().__init__()
         self.isolado = isolado
         self.pasta = Path(pasta) if pasta else qt.pasta_base() / "Resultados_QT"
@@ -345,15 +346,19 @@ class Radar(QWidget):
         self.copiados = set()       # ids copiados nesta janela: ganham o botão "Já postei"
         self.sairam = {}            # id: (motivo, quando) de quem não voltou na consulta do clique
         self.postados = {}
+        self.da_dupla = {}          # id: {"nome", "quando"} do que a outra pessoa marcou no computador dela
+        self.estado_dupla = {"fase": "desligada", "nomes": []}
         self.segurando = None       # desde quando a lista nova espera o mouse sair
         self.recado = None          # aviso curto por cima da página
         self.cartoes, self.linhas_radar = [], []
         self.vigia = vigia
         self.fotos = fotos
+        self.dupla = dupla
         self.contar_temas()
         if not isolado:
             self.vigia = vigia or execucao_qt.Vigia(self.pasta, self.filtros_vigia())
             self.fotos = fotos or modulo_fotos.Fotos(rotina.pasta_dados() / "fotos", self)
+            self.dupla = dupla or modulo_dupla.Dupla(self.pasta / "Shopee", self)
         self.relogio = QTimer(self)
         self.relogio.timeout.connect(self.marcar_tempo)
         self.relogio.setInterval(500)
@@ -390,6 +395,10 @@ class Radar(QWidget):
             self.vigia.visitou.connect(self.visitou)
             self.vigia.conferiu.connect(self.conferiu)
             self.vigia.start()
+        if self.dupla:
+            self.dupla.mudou.connect(self.mudou_dupla)
+            self.dupla.situacao.connect(self.mudou_situacao_dupla)
+            self.ligar_dupla()
         if self.vigia or not isolado:
             self.tique.start()
 
@@ -870,7 +879,7 @@ class Radar(QWidget):
         """As melhores, na ordem do motor. Quem ele abriu daqui há pouco fica até ele copiar e postar."""
         vivas = {}
         for x in todos:
-            if chave_oferta(x) not in self.postados:
+            if not self.ja_postada(chave_oferta(x)):
                 vivas.setdefault(chave_oferta(x), x)  # repetida na lista: vale a primeira
         no_topo, agora = {c.id for c in self.cartoes}, self.agora()
         abertas = [k for k in vivas if k in no_topo and k in self.aberturas
@@ -920,8 +929,9 @@ class Radar(QWidget):
         """(título, texto, botão) quando não há oferta para mostrar no topo."""
         real = self.painel_real()
         if real and real["itens"]:
-            return ("Você já postou todas as ofertas desta lista",
-                    "As próximas aparecem aqui sozinhas. As que você marcou voltam depois de 7 dias.", "")
+            return ("Vocês já postaram todas as ofertas desta lista" if self.da_dupla
+                    else "Você já postou todas as ofertas desta lista",
+                    "As próximas aparecem aqui sozinhas. As marcadas voltam depois de 7 dias.", "")
         if self.falta_conta():
             return ("Conecte a sua conta da Shopee para começar",
                     "Cadastre o AppID e a senha da Open API de afiliados uma vez. Depois disso o radar "
@@ -1057,14 +1067,23 @@ class Radar(QWidget):
             return "Esta oferta saiu da lista do radar."
         return mensagem.impedimento(x, self.agora(), self.aberturas.get(chave))
 
+    def ja_postada(self, chave):
+        return chave in self.postados or chave in self.da_dupla
+
     def situacao_postei(self, chave, cartao):
         if chave in self.postados:
             return "desfazer" if cartao.deitada else ""
-        return "marcar" if chave in self.copiados else ""
+        # a marca da outra pessoa só ela desfaz, no computador dela
+        return "marcar" if chave in self.copiados and chave not in self.da_dupla else ""
 
     def dia_postado(self, chave):
-        quando = instante(self.postados.get(chave))
-        return f"{quando:%d/%m}" if quando else ""
+        """"você postou em 22/12" ou "Ana postou em 22/12 às 14:32". Vazio: ninguém postou."""
+        if quando := instante(self.postados.get(chave)):
+            return f"você postou em {quando:%d/%m}"
+        marca = self.da_dupla.get(chave) or {}
+        if quando := instante(marca.get("quando")):
+            return f"{marca['nome']} postou em {quando:%d/%m} às {quando:%H:%M}"
+        return ""
 
     def pedido(self, acao, chave):
         {"abrir": self.abrir_oferta, "copiar": self.copiar_oferta, "postei": self.marcar_postado,
@@ -1084,6 +1103,8 @@ class Radar(QWidget):
         if self.vigia and self.painel_real()["canal"] in (RADAR, "Shopee"):
             self.vigia.conferir(chave)
         self.renovar_ofertas()
+        if chave in self.da_dupla:
+            self.avisar(f"Atenção: {self.dia_postado(chave)}.", 15)
 
     def conferiu(self, chave, r):
         """Resposta da consulta feita no clique em Abrir."""
@@ -1144,6 +1165,9 @@ class Radar(QWidget):
             return
         self.copiados.add(chave)
         self.renovar_ofertas()
+        if chave in self.da_dupla:
+            self.avisar(f"Copiado, mas atenção: {self.dia_postado(chave)}.", 30)
+            return
         self.avisar("Copiado. Confira preço e frete na Shopee antes de postar.", 15)
 
     def marcar_postado(self, chave):
@@ -1151,8 +1175,10 @@ class Radar(QWidget):
             self.avisar("Não consegui guardar o “Já postei”. Tente de novo.")
             return
         self.copiados.discard(chave)
+        self.publicar_dupla()
         self.reler()
-        self.avisar("Marcado. Sai do topo por 7 dias.", 30, acao="Desfazer",
+        dos_dois = " dos dois computadores" if self.estado_dupla["fase"] == "ok" else ""
+        self.avisar(f"Marcado. Sai do topo{dos_dois} por 7 dias.", 30, acao="Desfazer",
                     ao_clicar=lambda: self.desfazer_postado(chave))
 
     def desfazer_postado(self, chave):
@@ -1160,7 +1186,95 @@ class Radar(QWidget):
             self.avisar("Não consegui desfazer. Tente de novo.")
             return
         self.copiados.add(chave)
+        self.publicar_dupla()
         self.reler()
+
+    # ---- trabalhar em dupla
+
+    def ligar_dupla(self):
+        d = qt.objeto(self.pref.get("dupla"))
+        self.dupla.configurar(str(d.get("pasta") or ""), str(d.get("nome") or ""), str(d.get("id") or ""))
+
+    def publicar_dupla(self):
+        if self.dupla:
+            self.dupla.agora()
+
+    def mudou_dupla(self, marcas):
+        """A outra pessoa marcou ou desmarcou. Avisa se era uma oferta que ele ia postar."""
+        if self.encerrando:
+            return
+        novas = [k for k in marcas if not self.ja_postada(k)]
+        self.da_dupla = dict(marcas)
+        agora = self.agora()
+        for chave in novas:
+            aberta = recente((self.aberturas.get(chave) or {}).get("quando"), agora, mensagem.ABERTURA_MIN)
+            if chave in self.copiados or aberta:
+                self.copiados.discard(chave)
+                nome = str((self.vigente(chave) or {}).get("nome") or "a oferta que você abriu")
+                self.avisar(f"{marcas[chave]['nome']} acabou de postar: {nome[:48]}{'…' if len(nome) > 48 else ''}", 60)
+        self.atualizar_lista()
+
+    def mudou_situacao_dupla(self, estado):
+        if self.encerrando:
+            return
+        self.estado_dupla = dict(estado)
+        self.pintar_dupla()
+
+    def pintar_dupla(self):
+        fase, nomes = self.estado_dupla["fase"], self.estado_dupla["nomes"]
+        ligada = fase != "desligada"
+        if fase == "ok" and nomes:
+            texto_, cor = f"Ligado com {' e '.join(nomes)}. O “Já postei” vale para vocês.", VERDE
+        elif fase == "ok":
+            texto_, cor = "Pasta pronta. Falta ligar no outro computador, com a mesma pasta.", AMBAR
+        elif fase == "sem_pasta":
+            texto_, cor = ("Não achei a pasta. O Google Drive está aberto? O “Já postei” deste computador continua "
+                           "funcionando e vai para a pasta quando ela voltar."), AMBAR
+        elif fase == "erro":
+            texto_, cor = "Não consegui gravar na pasta agora. Vou tentar de novo sozinho.", AMBAR
+        elif fase == "ligando":
+            texto_, cor = "Procurando a pasta…", MUDO
+        else:
+            texto_, cor = "Desligado. O “Já postei” vale só neste computador.", MUDO
+        self.dupla_estado.setText(texto_)
+        self.dupla_estado.setStyleSheet(f"background:transparent;color:{cor};font-size:14px;font-weight:600;border:none;")
+        pasta = str(qt.objeto(self.pref.get("dupla")).get("pasta") or "")
+        self.dupla_pasta.setText(f"Pasta: {pasta}" if ligada and pasta else "")
+        self.dupla_pasta.setVisible(bool(self.dupla_pasta.text()))
+        self.btn_dupla.setText("Trocar pasta ou nome" if ligada else "Ligar")
+        self.btn_sem_dupla.setVisible(ligada)
+
+    def configurar_dupla(self):
+        atual = qt.objeto(self.pref.get("dupla"))
+        d, box = dialogo(self, "Trabalhar em dupla",
+                         "Escreva o seu nome, como a outra pessoa vai ver. Depois escolha a pasta compartilhada do "
+                         "Google Drive ou do OneDrive. No outro computador, faça o mesmo com a mesma pasta.")
+        nome = campo(str(atual.get("nome") or ""), "Seu nome")
+        nome.setMaxLength(20)
+        box.addWidget(nome)
+        btn = fechar_dialogo(box, d, "Escolher a pasta")
+        nome.textChanged.connect(lambda t: btn.setEnabled(bool(modulo_dupla.nome_limpo(t))))
+        btn.setEnabled(bool(modulo_dupla.nome_limpo(nome.text())))
+        try:
+            if not d.exec():
+                return
+            quem = modulo_dupla.nome_limpo(nome.text())
+        finally:
+            d.deleteLater()
+        pasta = QFileDialog.getExistingDirectory(self, "Pasta compartilhada entre os dois computadores",
+                                                 str(atual.get("pasta") or Path.home()))
+        if pasta:
+            self.guardar_dupla(pasta=str(Path(pasta)), nome=quem)
+
+    def guardar_dupla(self, pasta="", nome=""):
+        """O número deste computador é sorteado uma vez e fica: desligar e ligar de novo não cria outro."""
+        antes = qt.objeto(self.pref.get("dupla"))
+        self.pref["dupla"] = {"pasta": pasta, "nome": nome or str(antes.get("nome") or ""),
+                              "id": str(antes.get("id") or "") or modulo_dupla.novo_id()}
+        if not self.isolado:
+            qt.gravar_prefs(dupla=self.pref["dupla"])
+        if self.dupla:
+            self.ligar_dupla()
 
     def abrir_link(self, link):
         if not self.isolado:
@@ -1421,6 +1535,28 @@ class Radar(QWidget):
         corpo.addLayout(linha(csv, None, ml_btn))
         tela.addWidget(ml)
         self.bloqueados.extend([novo, apagar, testar, csv, ml_btn])
+        dois, meio = bloco()
+        meio.addLayout(linha(icone("repetir", tam=25), txt("Trabalhar em dupla", 19, INK, 650), None))
+        meio.addWidget(
+            txt(
+                "O “Já postei” passa a valer nos dois computadores, por uma pasta compartilhada do Google Drive ou do "
+                "OneDrive. A marca chega quando ele sincronizar, não é na hora. Vão só o seu nome, "
+                "o número do produto e a hora: nem senha, nem link.",
+                14,
+                MUDO,
+                400,
+                True,
+            )
+        )
+        self.dupla_estado = txt("", 14, MUDO, 600, True)
+        self.dupla_pasta = txt("", 13, MUDO, 400, True)
+        meio.addWidget(self.dupla_estado)
+        meio.addWidget(self.dupla_pasta)
+        self.btn_sem_dupla = botao("Desligar", lambda: self.guardar_dupla(), "danger")
+        self.btn_dupla = botao("Ligar", self.configurar_dupla, "primary", "pasta")
+        meio.addLayout(linha(self.btn_sem_dupla, None, self.btn_dupla))
+        tela.addWidget(dois)
+        self.pintar_dupla()
         tela.addStretch()
 
     def ir_ml(self):
@@ -1669,6 +1805,8 @@ class Radar(QWidget):
             self.vigia.encerrar()
         if self.fotos:
             self.fotos.encerrar()
+        if self.dupla:
+            self.dupla.encerrar()
 
     def ocupada(self):
         return bool((self.trabalho and self.trabalho.isRunning()) or (self.vigia and self.vigia.isRunning()))

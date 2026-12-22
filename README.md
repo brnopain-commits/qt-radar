@@ -1,4 +1,4 @@
-﻿# QT Radar 2.6.0
+﻿# QT Radar 2.7.0
 
 1. Abra QT_Radar.exe com dois cliques. A janela fica aberta até você sair.
 
@@ -38,6 +38,16 @@ O executável não possui assinatura digital, por isso o Windows pode mostrar um
 | Diz que é bom negócio | Não. Só cita o preço de costume quando a queda foi verificada | Sim, com os cortes abaixo |
 
 O cartão **não é uma conferência**. Abrir a oferta libera o texto, mas o programa não sabe se você olhou o carrinho. A marca Já postei do cartão fica no computador por 7 dias. A do painel fica no navegador, e uma não aparece na outra.
+
+## Trabalhar em dupla
+
+Em Conexões, Trabalhar em dupla faz o Já postei do cartão valer em mais de um computador. Não há servidor: vocês usam uma pasta compartilhada do Google Drive ou do OneDrive, que precisa estar instalado e aberto nos dois.
+
+1. Crie uma pasta, compartilhe com a outra pessoa como editor e confira se ela aparece no Explorador de Arquivos dos dois computadores.
+2. Em cada computador, clique em Ligar, escreva o nome de quem usa e escolha essa mesma pasta.
+3. Quando aparecer "Ligado com", a oferta marcada em um sai do topo do outro. Em Resultados aparece quem postou e quando.
+
+A marca leva o tempo que o Drive levar. Nesse intervalo os dois ainda podem postar a mesma oferta. Se a pasta sumir, o Já postei local continua valendo e é enviado quando ela voltar. Só quem marcou pode desfazer. Vão para a pasta o nome, o número do produto e a hora, nunca senha, link ou preço. Listas, preços e a marca do Painel completo não são compartilhados.
 
 ## Da pesquisa à mensagem no Painel completo
 
@@ -96,6 +106,7 @@ O script prepara um ambiente virtual, executa Ruff e os testes, cria o executáv
 | ciclo.py | Ritmo do radar automático: próximo tema, limite por hora e pausas |
 | mensagem.py | Texto do cartão, motivos para não copiar e marca Já postei |
 | fotos.py | Fotos dos produtos, com cache |
+| dupla.py | Já postei valendo em mais de um computador, por uma pasta sincronizada |
 | qt_radar.py | Menu, consultas, histórico por loja, CSV e painel diário |
 | entrada_manual.py | Validação da lista do Mercado Livre |
 | verificacao.py | Classificação do preço e dos riscos |

@@ -25,8 +25,8 @@ _URL_NO_NOME = re.compile(r"(?:https?://|www\.)\S*", re.I)
 _PROMESSA_NO_NOME = re.compile(
     r"[\[(]?\s*(?:at[ée]\s+)?-?\s*\d{1,2}\s*%\s*(?:off\b|(?:de\s+)?desc(?:onto)?\b\.?)\s*[\])]?|\bqueda de pre[çc]o\b", re.I)
 
-__all__ = ["ABERTURA_MIN", "AVISO", "POSTADO_DIAS", "VALIDADE_MIN", "assinatura", "impedimento",
-           "ler_postados", "marcar_postado", "texto"]
+__all__ = ["ABERTURA_MIN", "AVISO", "POSTADO_DIAS", "VALIDADE_MIN", "assinatura", "gravados", "impedimento",
+           "instante", "ler_postados", "marcar_postado", "recentes", "texto"]
 
 
 # ------------------------------------------------------------ leitura do item
@@ -57,7 +57,7 @@ def _link(x):
     return "" if _LINK_SENSIVEL.search(unquote(v)) else v
 
 
-def _quando(v):
+def instante(v):
     """Data com fuso. Sem fuso: a de texto é de Brasília (motor), a do Python é a do computador."""
     if isinstance(v, datetime):
         return v if v.tzinfo else v.astimezone()
@@ -85,7 +85,7 @@ def assinatura(x: dict) -> str:
 
 def impedimento(x: dict, agora: datetime, abertura: dict | None = None) -> str:
     """Motivo para não copiar, pronto para a dica do botão. Vazio: pode copiar."""
-    agora = _quando(agora)
+    agora = instante(agora)
     nivel = _nivel(x)
     if nivel not in NIVEIS:
         return "Oferta suspeita. O texto não é liberado." if nivel == "suspeita" else "Oferta sem avaliação."
@@ -95,13 +95,13 @@ def impedimento(x: dict, agora: datetime, abertura: dict | None = None) -> str:
         return "Sem link de afiliado da Shopee."
     if x.get("vendedor_aprovado") is not True:
         return "Nota do vendedor pendente."
-    if not _vale(_quando(x.get("visto")), agora, VALIDADE_MIN):
+    if not _vale(instante(x.get("visto")), agora, VALIDADE_MIN):
         return f"Preço visto há mais de {VALIDADE_MIN} min. Clique em Abrir para atualizar."
     if not isinstance(abertura, dict) or not abertura.get("assinatura"):
         return "Abra a oferta antes de copiar."
     if abertura["assinatura"] != assinatura(x):
         return "O preço ou o link mudou. Abra a oferta de novo."
-    if not _vale(_quando(abertura.get("quando")), agora, ABERTURA_MIN):
+    if not _vale(instante(abertura.get("quando")), agora, ABERTURA_MIN):
         return f"Você abriu há mais de {ABERTURA_MIN} min. Abra a oferta de novo."
     return ""
 
@@ -161,21 +161,26 @@ def _carregar(caminho):
             return {}
 
 
-def _recentes(itens, agora):
+def recentes(itens, agora):
     """Os dos últimos 7 dias. Um dia de folga para relógio que foi atrasado depois da marca."""
     limite, folga = timedelta(days=POSTADO_DIAS), timedelta(days=-1)
     validos = {}
     for chave, v in itens.items():
-        quando = _quando(v)
+        quando = instante(v)
         if quando is not None and folga <= agora - quando < limite:
             validos[str(chave)] = str(v)
     return validos
 
 
+def gravados(pasta: Path, agora: datetime | None = None) -> dict[str, str]:
+    """{id: data ISO} do que ele marcou nos últimos 7 dias. OSError se o arquivo estiver preso agora."""
+    return recentes(_carregar(Path(pasta) / ARQUIVO_POSTADOS), instante(agora or datetime.now(qt.FUSO)))
+
+
 def ler_postados(pasta: Path, agora: datetime | None = None) -> dict[str, str]:
-    """{id: data ISO} do que ele marcou nos últimos 7 dias. pasta é <saida>/Shopee."""
+    """O mesmo de gravados, para a tela: arquivo preso vale como vazio. pasta é <saida>/Shopee."""
     try:
-        return _recentes(_carregar(Path(pasta) / ARQUIVO_POSTADOS), _quando(agora or datetime.now(qt.FUSO)))
+        return gravados(pasta, agora)
     except OSError:
         return {}
 
@@ -185,10 +190,10 @@ def marcar_postado(pasta: Path, item_id: str, agora: datetime | None = None, des
     item_id = str(item_id or "").strip()
     if not item_id:
         return False
-    agora = _quando(agora or datetime.now(qt.FUSO))
+    agora = instante(agora or datetime.now(qt.FUSO))
     caminho = Path(pasta) / ARQUIVO_POSTADOS
     try:
-        itens = _recentes(_carregar(caminho), agora)
+        itens = recentes(_carregar(caminho), agora)
         if desfazer:
             itens.pop(item_id, None)
         else:

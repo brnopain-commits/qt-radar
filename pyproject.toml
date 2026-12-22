@@ -1,6 +1,6 @@
 [project]
 name = "qt-radar"
-version = "2.6.0"
+version = "2.7.0"
 description = "Caçador de ofertas para afiliados (Shopee e Mercado Livre)"
 requires-python = ">=3.10"
 

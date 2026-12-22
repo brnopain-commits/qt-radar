@@ -122,7 +122,7 @@ class Arquivos(unittest.TestCase):
 
 class Versoes(unittest.TestCase):
     def test_todas_iguais(self):
-        self.assertEqual(qt.VERSAO, "2.6.0")
+        self.assertEqual(qt.VERSAO, "2.7.0")
         self.assertEqual(re.search(r'^version = "(.+)"$', ler("pyproject.toml"), re.M)[1], qt.VERSAO)
         self.assertEqual(ler("README.md").splitlines()[0], f"# QT Radar {qt.VERSAO}")
         self.assertTrue(ler("LEIA_PRIMEIRO.txt").startswith(f"QT RADAR {qt.VERSAO} "))
@@ -137,7 +137,7 @@ class Versoes(unittest.TestCase):
                     "VarStruct"}
         usadas = {n.func.id for n in ast.walk(ast.parse(texto, mode="eval")) if isinstance(n, ast.Call)}
         self.assertEqual(usadas, chamadas)
-        self.assertIn("filevers=(2, 6, 0, 0)", texto)
+        self.assertIn("filevers=(2, 7, 0, 0)", texto)
         for ruim in ("2.6", "2.6.0b", "v2.6.0", ""):
             with self.assertRaises(SystemExit):
                 versao_exe.conteudo(ruim)

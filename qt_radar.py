@@ -42,7 +42,7 @@ import precificacao
 import rotina
 import verificacao
 
-VERSAO = "2.6.0"
+VERSAO = "2.7.0"
 NOTA_VENDEDOR = Decimal("4.0")
 FUSO = timezone(timedelta(hours=-3))
 COLUNAS = ["produto", "plataforma", "preco", "frete", "regiao", "mediana", "concorrente", "vendedor", "pagamento", "cupom", "ja_aplicado", "link", "condicoes"]
