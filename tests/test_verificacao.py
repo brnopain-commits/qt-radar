@@ -26,11 +26,13 @@ BOM = {"nota": D("4.9"), "vendas": 1200, "tipo_loja": [1], "comissao": D("12")}
 class QuedaReal(unittest.TestCase):
     hist = dias([22990] * 15 + [21990] * 5)
 
-    def test_menor_preco_do_mes_e_verificada(self):
+    def test_menor_preco_nos_dias_monitorados_e_verificada(self):
         r = avaliar(dict(BOM, preco=18990, desconto=D(20), nome="Fritadeira Air Fryer 4L"),
                     self.hist, "air fryer")
         self.assertEqual(r["nivel"], "verificada")
-        self.assertTrue(r["motivos"][0].startswith("Menor preço em 30 dias: R$ 189,90 (mediana R$ 229,90"))
+        self.assertTrue(r["motivos"][0].startswith("Menor preço frente aos 20 dias monitorados. R$ 189,90"))
+        self.assertIn("mediana de R$ 229,90", r["motivos"][0])
+        self.assertNotIn("30 dias", r["motivos"][0])
         self.assertIn("Loja oficial", r["motivos"])
         self.assertGreaterEqual(r["pontos"], 80)
         self.assertLessEqual(r["pontos"], 100)
@@ -39,7 +41,7 @@ class QuedaReal(unittest.TestCase):
         hist = dias([20000] + [25000] * 10)
         r = avaliar({"preco": 20500}, hist)  # 2,5% acima do mínimo, 18% abaixo da mediana
         self.assertEqual(r["nivel"], "verificada")
-        self.assertIn("Quase o menor preço em 30 dias", r["motivos"][0])
+        self.assertIn("Quase o menor preço frente aos 11 dias monitorados", r["motivos"][0])
 
     def test_longe_do_minimo_nao_e_verificada(self):
         hist = dias([15000] + [25000] * 10)
@@ -82,14 +84,18 @@ class DescontoInflado(unittest.TestCase):
 
     def test_desconto_pequeno_nao_e_inflado(self):
         r = avaliar({"preco": 9990, "desconto": D(15)}, dias([9990] * 10))
-        self.assertEqual(r["nivel"], "provavel")
+        self.assertEqual(r["nivel"], "suspeita")
+        self.assertIn("Sem economia", r["motivos"][0])
+        self.assertNotIn("inflado", r["motivos"][0])
 
     def test_queda_real_menor_que_a_anunciada_vira_aviso(self):
         produto = {"preco": 18990, "desconto": D(50)}
         r = avaliar(produto, dias([22990] * 10))  # queda real ~17%
-        self.assertEqual(r["nivel"], "verificada")
+        # Diferença de 33 pontos: o selo "verificada" fica de fora (no máximo "provável").
+        self.assertEqual(r["nivel"], "provavel")
         self.assertIn("A loja anuncia 50%, mas a queda real foi de 17%", r["motivos"])
         honesto = avaliar(dict(produto, desconto=D(17)), dias([22990] * 10))
+        self.assertEqual(honesto["nivel"], "verificada")
         self.assertGreater(honesto["pontos"], r["pontos"])
 
     def test_desconto_de_80_ou_mais(self):
@@ -254,9 +260,10 @@ class CamposOpcionais(unittest.TestCase):
         self.assertEqual(avaliar(None)["nivel"], "suspeita")
         self.assertEqual(avaliar({"preco": 0})["nivel"], "suspeita")
 
-    def test_preco_de_hoje_no_historico(self):
+    def test_minima_de_hoje_nao_substitui_preco_atual(self):
         r = avaliar({}, {HOJE.isoformat(): 18990, **dias([22990] * 10)})
-        self.assertEqual(r["nivel"], "verificada")
+        self.assertEqual(r["nivel"], "suspeita")
+        self.assertIn("preço da consulta atual", r["motivos"][0])
 
     def test_hoje_padrao(self):
         r = v.avaliar({"preco": 5000}, {})
@@ -270,16 +277,18 @@ class Pontuacao(unittest.TestCase):
                             "desconto": D(25), "comissao": D(12)})
         self.assertEqual(completo["nivel"], "provavel")
         self.assertEqual(simples["pontos"], 30)
-        self.assertEqual(completo["pontos"], 30 + 12 + 10 + 10 + 6 + 10)
-        for texto in ("Loja oficial", "Nota 4,9", "800 vendas", "Desconto anunciado de 25%",
-                      "Comissão alta: 12%"):
+        # Sem histórico, o desconto anunciado não soma bônus (ele não foi comprovado).
+        self.assertEqual(completo["pontos"], 30 + 12 + 10 + 10)
+        for texto in ("Loja oficial", "Nota 4,9", "800 vendas"):
             self.assertIn(texto, completo["motivos"])
+        self.assertNotIn("Desconto anunciado de 25%", completo["motivos"])
+        self.assertNotIn("comissão", " ".join(completo["motivos"]).lower())
 
     def test_cada_bonus_conta(self):
         base = avaliar({"preco": 9990})["pontos"]
+        # Desconto anunciado não entra aqui: sem histórico ele não soma (ver BonusSemHistorico).
         for extra in ({"tipo_loja": 1}, {"tipo_loja": ["4"]}, {"tipo_loja": [2]}, {"nota": D("4.8")},
-                      {"vendas": 500}, {"desconto": D(10)}, {"desconto": D(60)}, {"comissao": D(10)},
-                      {"comissao": D(7)}):
+                      {"vendas": 500}):
             with self.subTest(extra=extra):
                 self.assertGreater(avaliar(dict(extra, preco=9990))["pontos"], base)
 
@@ -308,6 +317,117 @@ class Pontuacao(unittest.TestCase):
         self.assertGreater(provavel["pontos"], suspeita["pontos"])
 
 
+class Regras24(unittest.TestCase):
+    """Invariantes comerciais. A qualidade depende da oferta observada."""
+    hist = dias([10000] * 7)
+
+    def test_comissao_nao_muda_nivel_pontuacao_ou_motivos(self):
+        for preco, nivel in [(8000, "verificada"), (9700, "provavel"), (10000, "suspeita")]:
+            sem = avaliar({"preco": preco}, self.hist)
+            self.assertEqual(sem["nivel"], nivel)
+            for comissao in [D(0), D(7), D(10), D("99.9"), "NaN", None]:
+                with self.subTest(nivel=nivel, comissao=comissao):
+                    self.assertEqual(avaliar({"preco": preco, "comissao": comissao}, self.hist), sem)
+
+    def test_exatamente_dez_por_cento_de_queda_com_ou_sem_desconto_anunciado(self):
+        # Desconto anunciado compatível com a queda (ou ausente) mantém o selo. Um desconto
+        # anunciado 15 pontos acima da queda real tira o selo (ver DescontoDescolado).
+        for desconto in (None, 10):
+            with self.subTest(desconto=desconto):
+                r = avaliar({"preco": 9000, "desconto": desconto}, self.hist)
+                self.assertEqual(r["nivel"], "verificada")
+                self.assertIn("10% abaixo", r["motivos"][0])
+        for desconto in (30, 60):
+            with self.subTest(desconto=desconto):
+                r = avaliar({"preco": 9000, "desconto": desconto}, self.hist)
+                self.assertEqual(r["nivel"], "provavel")
+                self.assertTrue(any("mas a queda real foi de 10%" in m for m in r["motivos"]))
+
+    def test_um_centavo_muda_a_elegibilidade(self):
+        r = avaliar({"preco": 9001}, self.hist)
+        self.assertEqual(r["nivel"], "provavel")
+        self.assertIn("9,99%", r["motivos"][0])
+        self.assertEqual(avaliar({"preco": 9001, "desconto": 30}, self.hist)["nivel"], "suspeita")
+        self.assertEqual(avaliar({"preco": 8999}, self.hist)["nivel"], "verificada")
+        self.assertEqual(avaliar({"preco": 8999, "desconto": 30}, self.hist)["nivel"], "provavel")
+
+    def test_sem_economia_com_historico_suficiente(self):
+        for preco in (10000, 10001, 11000):
+            with self.subTest(preco=preco):
+                r = avaliar(dict(BOM, preco=preco), self.hist)
+                self.assertEqual(r["nivel"], "suspeita")
+                self.assertIn("Sem economia", r["motivos"][0])
+
+    def test_cobertura_esparsa_e_dias_repetidos(self):
+        amostras = {**dias([10000] * 4), **dias([10000] * 3, inicio=28)}
+        amostras[HOJE - timedelta(days=1)] = 13000  # outra chave para o mesmo dia
+        r = avaliar({"preco": 8000}, amostras)
+        self.assertEqual(r["nivel"], "verificada")
+        self.assertIn("7 dias monitorados", r["motivos"][0])
+        self.assertNotIn("30 dias", r["motivos"][0])
+
+    def test_cobertura_completa(self):
+        r = avaliar({"preco": 8000}, dias([10000] * 35))
+        self.assertIn("30 dias monitorados", r["motivos"][0])
+
+    def test_variantes_sem_preco_unico_nao_confirmam_queda(self):
+        for dados in ({"teto": 8001}, {"teto": 14000}, {"variantes": True}):
+            with self.subTest(dados=dados):
+                r = avaliar(dict(BOM, preco=8000, **dados), self.hist)
+                self.assertEqual(r["nivel"], "provavel")
+                self.assertIn("opção exata", r["motivos"][0])
+                self.assertNotIn("já esteve mais barato", r["motivos"][0])
+                self.assertLess(r["pontos"], 80)
+
+    def test_teto_invertido_e_preco_isca_ficam_ocultos(self):
+        for teto in (7999, 24000):
+            with self.subTest(teto=teto):
+                self.assertEqual(avaliar({"preco": 8000, "teto": teto}, self.hist)["nivel"], "suspeita")
+
+    def test_preco_unico_pode_confirmar(self):
+        self.assertEqual(avaliar({"preco": 8000, "teto": 8000}, self.hist)["nivel"], "verificada")
+
+    def test_so_preco_minimo_da_shopee_exige_conferencia(self):
+        for teto in (None, "inválido", "0.00"):
+            with self.subTest(teto=teto):
+                item = v.produto_shopee({"priceMin": "80.00", "priceMax": teto, "sales": 900})
+                r = avaliar(item, self.hist)
+                self.assertEqual(r["nivel"], "provavel")
+                self.assertIn("preço máximo", r["motivos"][0])
+
+    def test_data_invalida_bloqueia(self):
+        r = v.avaliar({"preco": 8000}, self.hist, hoje="2026-02-30")
+        self.assertEqual(r["nivel"], "suspeita")
+        self.assertEqual(r["pontos"], 0)
+
+
+class DescontoDescolado(unittest.TestCase):
+    def test_desconto_anunciado_bem_maior_que_a_queda_nao_vira_verificada(self):
+        # Sete dias a R$ 100; hoje R$ 88 (queda de 12%) com 40% anunciado: a diferença de 28 pontos
+        # impede o selo. Sem o desconto anunciado, o mesmo preço seria verificada.
+        hist = dias([10000] * 7)
+        sem = avaliar(dict(BOM, preco=8800, nome="Fone Bluetooth"), hist, "fone")
+        self.assertEqual(sem["nivel"], "verificada")
+        com = avaliar(dict(BOM, preco=8800, desconto=D(40), nome="Fone Bluetooth"), hist, "fone")
+        self.assertEqual(com["nivel"], "provavel")
+        self.assertLessEqual(com["pontos"], 79)
+        self.assertTrue(any("anuncia 40%" in m for m in com["motivos"]))
+
+    def test_desconto_compativel_com_a_queda_ainda_pode_ser_verificada(self):
+        hist = dias([10000] * 7)
+        r = avaliar(dict(BOM, preco=8800, desconto=D(14), nome="Fone Bluetooth"), hist, "fone")
+        self.assertEqual(r["nivel"], "verificada")
+
+
+class BonusSemHistorico(unittest.TestCase):
+    def test_desconto_sem_historico_nao_soma_bonus(self):
+        para_comparar = avaliar(dict(BOM, preco=8000, nome="Fone Bluetooth"), {}, "fone")
+        com_desconto = avaliar(dict(BOM, preco=8000, desconto=D(40), nome="Fone Bluetooth"), {}, "fone")
+        self.assertEqual(com_desconto["nivel"], "provavel")
+        self.assertEqual(com_desconto["pontos"], para_comparar["pontos"])
+        self.assertFalse(any("Desconto anunciado" in m for m in com_desconto["motivos"]))
+
+
 class Resumo(unittest.TestCase):
     def test_contagem(self):
         itens = [{"nivel": "verificada"}, {"nivel": "suspeita"}, {"verificacao": {"nivel": "suspeita"}},
@@ -330,7 +450,8 @@ class ProdutoShopee(unittest.TestCase):
         self.assertEqual(p["categorias"], [100636, 100717])
         self.assertEqual(p["fim_comissao"], date(2026, 12, 31))
         r = v.avaliar(p, dias([22990] * 10), "air fryer", HOJE)
-        self.assertEqual(r["nivel"], "verificada")
+        self.assertEqual(r["nivel"], "provavel")
+        self.assertIn("opção exata", r["motivos"][0])
 
     def test_no_vazio(self):
         p = v.produto_shopee({})

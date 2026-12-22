@@ -4,3 +4,15 @@ build/
 dist/
 *.spec
 .env
+.venv*/
+.ruff_cache/
+*.dat
+*.log
+*.json
+*.exe
+*.zip
+*.csv
+!docs/Modelo_ML.csv
+.env.*
+!.env.example
+!docs/Piloto_30_ofertas.csv

@@ -57,11 +57,11 @@ Suposições (não confirmadas em documentação)
   - O relatório costuma atrasar 1 a 2 dias (observação de [E], não da documentação).
   - O total pode diferir alguns centavos do portal: cada item é arredondado para centavos.
 
-Situação considerada (por item; displayItemStatus, senão orderStatus)
-  concluido  COMPLETED: conta no total; ainda passa pela validação da Shopee antes do pagamento.
-  pendente   PENDING (ou situação não informada): conta no total, mas ainda pode ser cancelado.
-  nao_pago   UNPAID: comprador não pagou; fica fora do total.
-  cancelado  CANCELLED, INVALID, FRAUD...: fica fora do total.
+Situação considerada por item
+  COMPLETED ainda pode sofrer ajustes antes do pagamento. PENDING entra na previsão.
+  UNPAID, CANCELLED, INVALID e FRAUD ficam fora, mesmo se o outro campo indicar conclusão.
+  Um status ausente ou desconhecido na API deixa a apuração incompleta.
+  O resumo não substitui a validação de pagamento da Shopee.
 
 API pública
   consultar_conversoes(api, inicio, fim, limite=500, max_paginas=10, *, agora=None,
@@ -164,9 +164,16 @@ def _decimal(v):
     if isinstance(v, (int, Decimal)):
         n = Decimal(v)
     else:
-        s = str(v).strip().replace("R$", "").replace(" ", "").replace("\u00a0", "")
+        s = str(v).strip().removeprefix("R$").strip()
+        if len(s) > 64:
+            return None
         if "," in s and "." in s:
-            s = s.replace(".", "").replace(",", ".") if s.rfind(",") > s.rfind(".") else s.replace(",", "")
+            if re.fullmatch(r"-?[0-9]{1,3}(?:\.[0-9]{3})+,[0-9]+", s):
+                s = s.replace(".", "").replace(",", ".")
+            elif re.fullmatch(r"-?[0-9]{1,3}(?:,[0-9]{3})+\.[0-9]+", s):
+                s = s.replace(",", "")
+            else:
+                return None
         else:
             s = s.replace(",", ".")
         if not re.fullmatch(r"-?[0-9]+(\.[0-9]+)?|-?\.[0-9]+", s):
@@ -181,7 +188,7 @@ def _decimal(v):
 def centavos(v):
     """Reais (texto ou número) em centavos inteiros, ROUND_HALF_UP. None se inválido ou absurdo."""
     n = _decimal(v)
-    if n is None or abs(n) > Decimal("99999999.99"):
+    if n is None or n.copy_abs() > Decimal("99999999.99"):
         return None
     return int((n * 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))
 
@@ -210,20 +217,24 @@ def _sub_id(utm):
 
 
 def _pedido(v):
+    if isinstance(v, bool):
+        return ""
     s = _texto(v, 60)
     return s if re.fullmatch(r"[A-Za-z0-9_-]{1,60}", s) else ""
 
 
 def status_normalizado(item_status, pedido_status=None):
-    """(situação, original). A situação do item tem prioridade sobre a do pedido."""
-    bruto = _texto(item_status, 40).upper() or _texto(pedido_status, 40).upper()
-    if any(p in bruto for p in ("CANCEL", "INVALID", "FRAUD", "REJECT")):
-        return CANCELADO, bruto
-    if "UNPAID" in bruto:
-        return NAO_PAGO, bruto
-    if "COMPLET" in bruto:
+    """Aceita conclusão explícita. Cancelamento e falta de pagamento têm precedência."""
+    estados = (_texto(item_status, 40).upper(), _texto(pedido_status, 40).upper())
+    for st in estados:
+        if any(p in st for p in ("CANCEL", "INVALID", "FRAUD", "REJECT", "REFUND", "RETURN")):
+            return CANCELADO, st
+    if "UNPAID" in estados:
+        return NAO_PAGO, "UNPAID"
+    bruto = estados[0] or estados[1]
+    if bruto == "COMPLETED":
         return CONCLUIDO, bruto
-    return PENDENTE, bruto  # PENDING ou não informado
+    return PENDENTE, bruto  # formato compatível, sem confirmar estados desconhecidos
 
 
 def _instante(v, fim):
@@ -309,7 +320,7 @@ def _consulta(inicio_ts, fim_ts, limite, scroll, campos):
 
 
 def _scroll_ok(v):
-    return isinstance(v, str) and 0 < len(v) <= 2048 and v.isprintable()
+    return isinstance(v, str) and bool(v.strip()) and len(v) <= 2048 and v.isprintable()
 
 
 def normalizar(nodes):
@@ -321,29 +332,111 @@ def normalizar(nodes):
                 "sub_id": _sub_id(node.get("utmContent")),
                 "conversao": _numero(node.get("conversionId"))}
         linhas = []
-        for ordem in _lista(node.get("orders")):
+        pedidos = _lista(node.get("orders"))
+        for ordem in pedidos:
             ordem = _objeto(ordem)
             pedido = _pedido(ordem.get("orderId"))
+            status_pedido, _ = status_normalizado(None, ordem.get("orderStatus"))
             for item in _lista(ordem.get("items")):
                 item = _objeto(item)
                 status, original = status_normalizado(item.get("displayItemStatus"), ordem.get("orderStatus"))
                 qtd = _decimal(item.get("qty"))
+                qtd_ok = qtd is not None and 1 <= qtd <= 2147483647 and qtd == qtd.to_integral_value()
+                comissao = centavos(item.get("itemTotalCommission"))
                 linhas.append(dict(
-                    base, pedido=pedido, status=status, status_original=original,
+                    base, pedido=pedido, status=status, status_original=original, status_pedido=status_pedido,
                     item_id=_numero(item.get("itemId")), modelo=_numero(item.get("modelId")),
                     nome=_texto(item.get("itemName"), 120) or "Produto sem nome",
                     preco_centavos=centavos(item.get("itemPrice")),
-                    comissao_centavos=centavos(item.get("itemTotalCommission")) or 0,
-                    qtd=int(qtd) if qtd is not None and qtd >= 1 and qtd == qtd.to_integral_value() else 1))
-        if not linhas and (centavos(node.get("totalCommission")) or 0):
-            # Conversão sem itens detalhados: guarda o total para não sumir do resumo.
-            pedidos = [_objeto(o) for o in _lista(node.get("orders"))]
-            status, original = status_normalizado(None, pedidos[0].get("orderStatus") if pedidos else None)
-            linhas.append(dict(base, pedido=_pedido(pedidos[0].get("orderId")) if pedidos else "",
+                    comissao_centavos=comissao if comissao is not None else 0,
+                    comissao_ausente=comissao is None, status_ausente=status == PENDENTE and original != "PENDING",
+                    qtd=int(qtd) if qtd_ok else 1, qtd_ausente=not qtd_ok))
+        if not linhas and len(pedidos) == 1:
+            # Jamais atribuir o total de vários pedidos à situação do primeiro.
+            unico = _objeto(pedidos[0])
+            status, original = status_normalizado(None, unico.get("orderStatus"))
+            total = centavos(node.get("totalCommission"))
+            if total is None and status in CONTA_NO_TOTAL:
+                continue
+            linhas.append(dict(base, pedido=_pedido(unico.get("orderId")), sem_itens=True,
+                               status_pedido=status,
+                               status_ausente=status == PENDENTE and original != "PENDING",
                                status=status, status_original=original, item_id="", modelo="",
                                nome="Pedido sem itens detalhados", preco_centavos=None,
-                               comissao_centavos=centavos(node.get("totalCommission")), qtd=1))
+                               comissao_centavos=total or 0, qtd=0))
         saida.extend(linhas)
+    return saida
+
+
+def _parcial(rel, aviso):
+    rel.parcial = True
+    if aviso not in rel.avisos:
+        rel.avisos.append(aviso)
+
+
+def _conciliar(linhas, rel):
+    """Uma linha por pedido, produto e modelo, inclusive ao mudar de página ou conversão.
+
+    Prefere detalhes ao total agregado. Entre cópias divergentes, cancelamento e
+    compra não paga prevalecem. Divergências de valor exigem conferência manual.
+    """
+    por_item, bloqueios, detalhados, modelos = {}, {}, set(), set()
+    for linha in linhas:
+        if not isinstance(linha, dict):
+            _parcial(rel, "Há registros sem dados de venda.")
+            continue
+        pedido = _pedido(linha.get("pedido"))
+        item, modelo = _numero(linha.get("item_id")), _numero(linha.get("modelo"))
+        if not pedido or (not item and not linha.get("sem_itens")):
+            _parcial(rel, "Vendas sem identificação suficiente ficaram fora da soma.")
+            continue
+        st = linha.get("status")
+        if st not in (CONCLUIDO, PENDENTE, CANCELADO, NAO_PAGO):
+            _parcial(rel, "Vendas com situação desconhecida ficaram fora da soma.")
+            continue
+        if linha.get("status_pedido") in (NAO_PAGO, CANCELADO) and bloqueios.get(pedido) != CANCELADO:
+            bloqueios[pedido] = linha["status_pedido"]
+        if item:
+            detalhados.add(pedido)
+        if modelo:
+            modelos.add((pedido, item))
+        chave = pedido, item, modelo
+        anterior = por_item.get(chave)
+        atual = dict(linha, pedido=pedido, item_id=item, modelo=modelo)
+        if anterior:
+            anteriores = anterior["status"], st
+            if CANCELADO in anteriores:
+                atual["status"] = CANCELADO
+            elif NAO_PAGO in anteriores:
+                atual["status"] = NAO_PAGO
+            elif PENDENTE in anteriores:
+                atual["status"] = PENDENTE
+            campos = ("comissao_centavos", "qtd", "comissao_ausente", "status_ausente", "qtd_ausente")
+            if anterior.get("conflito") or any(anterior.get(k) != atual.get(k) for k in campos):
+                atual["conflito"] = True
+        por_item[chave] = atual
+    saida = []
+    for (pedido, item, modelo), x in por_item.items():
+        if not item and pedido in detalhados:
+            continue
+        if not modelo and (pedido, item) in modelos:
+            _parcial(rel, "Variação sem identificação sobreposta a registros detalhados. Confira o pedido.")
+            continue
+        if pedido in bloqueios:
+            x["status"] = bloqueios[pedido]
+        c = x.get("comissao_centavos")
+        invalido = not isinstance(c, int) or isinstance(c, bool) or abs(c) > 9999999999
+        if x["status"] in CONTA_NO_TOTAL:
+            if x.get("conflito") or x.get("status_ausente") or x.get("comissao_ausente") or invalido:
+                _parcial(rel, "Há comissões ausentes, divergentes ou sem situação válida. Foram excluídas da soma.")
+                continue
+            if x.get("sem_itens") or x.get("qtd_ausente"):
+                _parcial(rel, "Há compras sem quantidade ou detalhamento. A contagem de itens é parcial.")
+            if c < 0:
+                _parcial(rel, "A soma inclui um ajuste negativo. Confira o fechamento na Shopee.")
+        elif invalido or x.get("conflito"):
+            x["comissao_centavos"] = 0
+        saida.append(x)
     return saida
 
 
@@ -379,11 +472,11 @@ def consultar_conversoes(api, inicio, fim, limite=LIMITE_PAGINA, max_paginas=10,
     except (TypeError, ValueError):
         limite, max_paginas = LIMITE_PAGINA, 10
 
-    forma, consultas_novas, erros, vistos, parar = 0, 0, [], set(), False
+    forma, consultas_novas, erros, parar = 0, 0, [], False
     for a, b in janelas(ini, fi, janela_dias):
         if parar:
             break
-        scroll, paginas = None, 0
+        scroll, paginas, cursores = None, 0, set()
         while True:
             if scroll is None:
                 if consultas_novas:
@@ -403,22 +496,32 @@ def consultar_conversoes(api, inicio, fim, limite=LIMITE_PAGINA, max_paginas=10,
                 erros.append((_dm(a, False) + " a " + _dm(b, False), _explicar(e)))
                 parar = _para_tudo(e)
                 break
+            rel = _objeto(_objeto(dados).get("conversionReport"))
+            if not isinstance(rel.get("nodes"), list):
+                erros.append((_dm(a, False) + " a " + _dm(b, False), "relatório ausente ou inválido"))
+                break
             paginas += 1
             res.paginas += 1
-            rel = _objeto(_objeto(dados).get("conversionReport"))
-            for linha in normalizar(rel.get("nodes")):
-                chave = (linha["conversao"], linha["pedido"], linha["item_id"], linha["modelo"])
-                if any(chave):
-                    if chave in vistos:
-                        continue
-                    vistos.add(chave)
-                res.append(linha)
+            for node in rel["nodes"]:
+                ts = _decimal(_objeto(node).get("purchaseTime"))
+                if ts is None or not a <= ts <= b or ts != ts.to_integral_value():
+                    _parcial(res, "Conversões sem data válida ou fora do período foram excluídas.")
+                    continue
+                linhas = normalizar([node])
+                if not linhas or any(not _lista(_objeto(o).get("items")) for o in _lista(node.get("orders"))):
+                    _parcial(res, "Há pedidos sem detalhamento. Não foi possível conferir todos os itens.")
+                res.extend(linhas)
             info = _objeto(rel.get("pageInfo"))
-            if not info.get("hasNextPage"):
+            if not isinstance(info.get("hasNextPage"), bool):
+                _parcial(res, "A Shopee não confirmou se o relatório chegou à última página.")
+                break
+            if not info["hasNextPage"]:
                 break
             if not _scroll_ok(info.get("scrollId")):
-                res.parcial = True
-                res.avisos.append("A Shopee indicou mais vendas, mas não mandou a próxima página.")
+                _parcial(res, "A Shopee indicou mais vendas, mas não mandou a próxima página.")
+                break
+            if info["scrollId"] in cursores:
+                _parcial(res, "A paginação se repetiu. A leitura foi interrompida para evitar duplicação.")
                 break
             if paginas >= max_paginas:
                 res.parcial = True
@@ -426,6 +529,8 @@ def consultar_conversoes(api, inicio, fim, limite=LIMITE_PAGINA, max_paginas=10,
                                   f"({_dm(a, False)} a {_dm(b, False)}); pode haver mais vendas.")
                 break
             scroll = info["scrollId"]
+            cursores.add(scroll)
+    res[:] = _conciliar(res, res)
     if erros:
         if not res.paginas:
             res.falha = erros[0][1]
@@ -448,31 +553,31 @@ def resumo(conversoes, periodo_txt):
     confirmado_txt/_centavos, pendente_txt/_centavos, nao_pago_txt, nao_pagos, cancelados,
     canais (top 5 por sub_id), disponivel, parcial, demo. No top também vai ganho_centavos.
     """
-    linhas = [x for x in (conversoes or []) if isinstance(x, dict)]
+    conferencia = Conversoes()
+    linhas = _conciliar(conversoes or [], conferencia)
     falha = getattr(conversoes, "falha", None)
-    avisos = [a for a in getattr(conversoes, "avisos", []) if a]
+    avisos = list(dict.fromkeys([a for a in getattr(conversoes, "avisos", []) if a] + conferencia.avisos))
     demo = bool(getattr(conversoes, "demo", False))
-    parcial = bool(getattr(conversoes, "parcial", False))
+    parcial = bool(getattr(conversoes, "parcial", False) or conferencia.parcial)
 
     soma = {CONCLUIDO: 0, PENDENTE: 0, NAO_PAGO: 0, CANCELADO: 0}
     por_pedido, produtos, canais, desconhecidos, itens = {}, {}, {}, 0, 0
-    for i, x in enumerate(linhas):
-        st = x.get("status") if x.get("status") in soma else PENDENTE
-        c = x.get("comissao_centavos") if type(x.get("comissao_centavos")) is int else 0
-        pedido = x.get("pedido") or ("conv:" + x["conversao"] if x.get("conversao") else f"linha:{i}")
+    for x in linhas:
+        st, c, pedido = x["status"], x["comissao_centavos"], x["pedido"]
         por_pedido.setdefault(pedido, set()).add(st)
         soma[st] += c
         if st not in CONTA_NO_TOTAL:
             continue
         if st == PENDENTE and not x.get("status_original"):
             desconhecidos += 1
-        qtd = x.get("qtd") if type(x.get("qtd")) is int and x.get("qtd") > 0 else 1
-        itens += qtd
-        chave = x.get("item_id") or ("nome:" + str(x.get("nome")))
-        p = produtos.setdefault(chave, {"nome": _texto(x.get("nome"), 100) or "Produto sem nome",
-                                        "c": 0, "pedidos": set()})
-        p["c"] += c
-        p["pedidos"].add(pedido)
+        if not x.get("sem_itens"):
+            qtd = x.get("qtd")
+            if not x.get("qtd_ausente") and type(qtd) is int and qtd > 0:
+                itens += qtd
+            p = produtos.setdefault(x["item_id"], {"nome": _texto(x.get("nome"), 100) or "Produto sem nome",
+                                                     "c": 0, "pedidos": set()})
+            p["c"] += c
+            p["pedidos"].add(pedido)
         k = _texto(x.get("sub_id"), 60) or "sem sub_id"
         q = canais.setdefault(k, {"c": 0, "pedidos": set()})
         q["c"] += c
@@ -488,17 +593,19 @@ def resumo(conversoes, periodo_txt):
         return [dict({nome: kv[1]["nome"] if nome == "nome" else kv[0]}, ganho_txt=brl(kv[1]["c"]),
                      ganho_centavos=kv[1]["c"], pedidos=len(kv[1]["pedidos"])) for kv in ordem[:5]]
 
-    sem_dados = falha is not None and not linhas
+    sem_dados = (falha is not None or parcial) and not linhas
     partes = []
     if demo:
         partes.append("Demonstração com vendas fictícias.")
-    if sem_dados:
+    if parcial:
+        partes.append("Relatório parcial. Confira os valores no painel de afiliados antes de usá-los.")
+    if falha and sem_dados:
         partes.append(f"Não foi possível ler suas vendas na Shopee: {falha}. A busca de ofertas não é afetada.")
-    elif not linhas:
+    elif not linhas and not sem_dados:
         partes.append("Nenhuma venda registrada no período. Vendas recentes podem levar 1 a 2 dias "
                       "para aparecer no relatório.")
     else:
-        if soma[PENDENTE] or nao_pagos or cancelados or desconhecidos:
+        if any(x["status"] == PENDENTE for x in linhas) or nao_pagos or cancelados or desconhecidos:
             partes.append(f"O total soma concluídos ({brl(soma[CONCLUIDO])}, ainda sujeitos à validação "
                           f"da Shopee) e pendentes ({brl(soma[PENDENTE])}, que podem ser cancelados até a "
                           "entrega).")
@@ -519,9 +626,9 @@ def resumo(conversoes, periodo_txt):
         "top": top(produtos, "nome"),
         "aviso": " ".join(partes) or None,
         "total_centavos": total,
-        "confirmado_centavos": soma[CONCLUIDO], "confirmado_txt": brl(soma[CONCLUIDO]),
-        "pendente_centavos": soma[PENDENTE], "pendente_txt": brl(soma[PENDENTE]),
-        "nao_pago_txt": brl(soma[NAO_PAGO]), "nao_pagos": len(nao_pagos), "cancelados": len(cancelados),
+        "confirmado_centavos": soma[CONCLUIDO], "confirmado_txt": "—" if sem_dados else brl(soma[CONCLUIDO]),
+        "pendente_centavos": soma[PENDENTE], "pendente_txt": "—" if sem_dados else brl(soma[PENDENTE]),
+        "nao_pago_txt": "—" if sem_dados else brl(soma[NAO_PAGO]), "nao_pagos": len(nao_pagos), "cancelados": len(cancelados),
         "canais": top(canais, "sub_id"),
         "disponivel": not sem_dados, "parcial": parcial, "demo": demo,
     }

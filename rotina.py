@@ -1,6 +1,6 @@
 """Rotina do QT Radar: o que ajuda no dia a dia, fora da busca de ofertas.
 
-- Registro em arquivo (qt_radar.log) que nunca grava senhas nem tokens.
+- Registro com mascaramento de credenciais conhecidas (qt_radar.log).
 - Agendamento diário no Agendador de Tarefas do Windows (schtasks, sem administrador).
 - Aviso na tela do Windows (notificação) ao terminar uma busca.
 - Texto de diagnóstico pronto para copiar e colar no suporte.
@@ -15,6 +15,7 @@ import codecs
 from contextlib import contextmanager, suppress
 import csv
 from datetime import datetime, timedelta, timezone
+import errno
 import functools
 import html
 import io
@@ -29,6 +30,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from urllib.parse import quote, quote_plus
 import uuid
 
@@ -41,6 +43,7 @@ TAMANHO_LOG = 512 * 1024
 COPIAS_LOG = 3
 NOME_TRAVA = "qt_radar.lock"
 VALIDADE_TRAVA = timedelta(hours=2)
+PASSO_TRAVA = 0.1                 # segundos entre tentativas de quem espera a trava
 MASCARA = "****"
 MIN_SEGREDO = 4                   # valores menores mascarariam o log inteiro
 APP_ID_POWERSHELL = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
@@ -110,14 +113,22 @@ def programa_atual():
 
 # ------------------------------------------------------- segredos e registro
 
-_segredos = set()
+_segredos = set()                 # registrados fora de escopo (linha de comando)
+_escopos = []                     # um conjunto por operação em curso (ver escopo_segredos)
+_escopo_atual = threading.local()
 _segredos_trava = threading.Lock()
 
 # Formas comuns de segredo que escapam do registro explícito.
+_CHAVES = (r"client[_-]?secret|app[_-]?(?:id|secret)|secret|segredo|senha|password|access[_-]?token"
+           r"|refresh[_-]?token|session[_-]?id|token|signature|assinatura|credential|(?:x-)?api[_-]?key")
 _PADROES = (
-    (re.compile(r"(?i)\b(client_secret|app_?secret|secret|senha|password|access_token|refresh_token"
-                r"|token|signature|assinatura)(\"?\s*[=:]\s*\"?)([^\s,;&\"'}]+)"), r"\1\2" + MASCARA),
-    (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1" + MASCARA),
+    # Campos JSON, repr de dicionários, parâmetros de URL, formas da Shopee e do Mercado Livre.
+    (re.compile(rf"""(?i)(\b(?:shopee_|ml_)?(?:{_CHAVES})["']?[ \t]*[=:][ \t]*)"""
+                + r"""(?:"(?:[^"\\\r\n]|\\.)*(?:"|$)|'(?:[^'\\\r\n]|\\.)*(?:'|$)|[^\s,;&}]+)"""),
+     r"\1" + MASCARA),
+    (re.compile(r"""(?i)(\b(?:authorization|(?:set-)?cookie)["']?[ \t]*[=:][ \t]*)[^\r\n]+"""),
+     r"\1" + MASCARA),
+    (re.compile(r"(?i)\b((?:bearer|basic)[ \t]+)[A-Za-z0-9._~+/=-]+"), r"\1" + MASCARA),
     (re.compile(r"\b(?:APP_USR|TG)-[0-9A-Za-z-]{10,}"), MASCARA),  # tokens do Mercado Livre
 )
 
@@ -130,21 +141,44 @@ def _variantes(segredo):
 
 
 def registrar_segredo(segredo):
-    """Passa a trocar este valor por **** no log e no diagnóstico. Ignora textos curtos."""
+    """Passa a trocar este valor por **** no log e no diagnóstico. Ignora textos curtos.
+
+    Dentro de escopo_segredos() o valor pertence àquela operação e sai junto com ela."""
     s = "" if segredo is None else str(segredo)
+    pilha = getattr(_escopo_atual, "pilha", None)
     with _segredos_trava:
+        destino = pilha[-1] if pilha else _segredos
         for forma in {s, s.strip()}:
-            _segredos.update(_variantes(forma))
+            destino.update(_variantes(forma))
+
+
+@contextmanager
+def escopo_segredos():
+    """Segredos de uma operação (busca, visita). O fim dela não apaga os das outras em curso.
+
+    Vale para a thread que abriu o escopo. A máscara alcança todas as threads."""
+    pilha = _escopo_atual.__dict__.setdefault("pilha", [])
+    meu = set()
+    with _segredos_trava:
+        _escopos.append(meu)
+    pilha.append(meu)
+    try:
+        yield
+    finally:
+        pilha.pop()
+        with _segredos_trava:
+            _escopos[:] = [e for e in _escopos if e is not meu]
 
 
 def esquecer_segredos():
+    """Esquece os registrados fora de escopo. Os de operações em curso continuam mascarados."""
     with _segredos_trava:
         _segredos.clear()
 
 
 def segredos_registrados():
     with _segredos_trava:
-        return frozenset(_segredos)
+        return frozenset(_segredos.union(*_escopos))
 
 
 def mascarar(texto, segredos):
@@ -183,9 +217,9 @@ def _sem_pasta_usuario(s):
     return s
 
 
-def limpar(texto, ocultar_pasta_usuario=False):
+def limpar(texto, ocultar_pasta_usuario=False, *, extras=()):
     """Mascara os segredos registrados e formas típicas (senha=, token:, Bearer, APP_USR-)."""
-    s = mascarar(texto, segredos_registrados())
+    s = mascarar(texto, segredos_registrados().union(extras))
     for padrao, troca in _PADROES:
         s = padrao.sub(troca, s)
     return _sem_pasta_usuario(s) if ocultar_pasta_usuario else s
@@ -198,20 +232,20 @@ class FiltroSegredos(logging.Filter):
         try:
             msg = record.getMessage()
         except Exception:  # noqa: BLE001  mensagem mal formatada não pode derrubar o programa
-            msg = f"{record.msg} {record.args!r}"
-        record.msg, record.args = limpar(msg), None
+            msg = "Evento omitido por erro de formatação."
+        record.msg, record.args = limpar(msg, True), None
         if record.exc_info and not record.exc_text:
             record.exc_text = logging.Formatter().formatException(record.exc_info)
         if record.exc_text:
-            record.exc_text = limpar(record.exc_text)
+            record.exc_text = limpar(record.exc_text, True)
         if record.stack_info:
-            record.stack_info = limpar(record.stack_info)
+            record.stack_info = limpar(record.stack_info, True)
         return True
 
 
 class _FormatoSeguro(logging.Formatter):
     def format(self, record):
-        return limpar(super().format(record))
+        return limpar(super().format(record), True)
 
 
 class _ArquivoLog(RotatingFileHandler):
@@ -351,7 +385,7 @@ def nome_tarefa(horario):
 def linha_comando(exe, argumentos=()):
     """Comando da tarefa: caminho do programa entre aspas e os argumentos."""
     exe = str(exe or "").strip()
-    if not exe or '"' in exe or not PureWindowsPath(exe).is_absolute():
+    if not exe or '"' in exe or any(ord(c) < 32 for c in exe) or not PureWindowsPath(exe).is_absolute():
         raise ErroRotina("Caminho do programa inválido para agendar. Use o caminho completo do QT_Radar.exe.")
     args = [str(a) for a in argumentos or ()]
     if any('"' in a or any(ord(c) < 32 for c in a) for a in args):
@@ -376,7 +410,7 @@ def _schtasks(argumentos, acao):
 
 
 def _nome_nosso(nome):
-    return re.fullmatch(re.escape(PREFIXO) + r"([0-9]{2})h([0-9]{2})", nome)
+    return re.fullmatch(re.escape(PREFIXO) + r"([01][0-9]|2[0-3])h([0-5][0-9])", nome)
 
 
 def agendar(exe, horarios, argumentos=(), *, substituir=True, ajustar_energia=True):
@@ -397,7 +431,7 @@ def agendar(exe, horarios, argumentos=(), *, substituir=True, ajustar_energia=Tr
             raise ErroRotina(f"Não consegui criar o agendamento das {h}. O Windows respondeu: "
                              f"{_resumo(r.stderr or r.stdout) or 'sem detalhes'}")
         criadas.append(nome)
-        _log.info("Agendado %s: %s", nome, linha)
+        _log.info("Agendado %s", nome)
     if substituir:
         _remover_outras(criadas)
     if ajustar_energia:
@@ -447,11 +481,11 @@ def ler_csv_schtasks(texto):
         if not linha:
             continue
         nome = linha[0].strip().lstrip("\\")
-        if not nome.startswith(PREFIXO) or "\\" in nome or nome in vistos:
+        m = _nome_nosso(nome)
+        if not m or nome in vistos:
             continue
         vistos.add(nome)
-        m = _nome_nosso(nome)
-        tarefas.append({"nome": nome, "horario": f"{m[1]}:{m[2]}" if m else "",
+        tarefas.append({"nome": nome, "horario": f"{m[1]}:{m[2]}",
                         "proxima": linha[1].strip() if len(linha) > 1 else "",
                         "status": linha[2].strip() if len(linha) > 2 else ""})
     return sorted(tarefas, key=lambda t: (t["horario"] or "99:99", t["nome"]))
@@ -471,6 +505,8 @@ def listar_agendamentos():
 
 
 def _apagar(nome):
+    if not _nome_nosso(nome):
+        raise ErroRotina("A tarefa não corresponde ao padrão do QT Radar.")
     r = _schtasks(["/Delete", "/TN", nome, "/F"], f"apagar o agendamento {nome}")
     if r.returncode != 0:
         _log.warning("Falha ao apagar %s: %s", nome, _resumo(r.stderr or r.stdout))
@@ -561,7 +597,7 @@ def notificar(titulo, texto, arquivo_para_abrir=None):
                 uri = _uri_arquivo(arquivo_para_abrir)
             except ValueError as e:
                 _log.warning("Aviso sem clique (caminho inválido): %s", e)
-        script = script_aviso(xml_aviso(titulo, texto, uri))
+        script = script_aviso(xml_aviso(limpar(titulo, True), limpar(texto, True), uri))
     except Exception as e:  # noqa: BLE001  aviso é opcional, nunca derruba a busca
         _log.warning("Aviso não montado: %s", e)
         return False
@@ -592,7 +628,7 @@ def _nome_sistema():
         return sys.platform
 
 
-def _linhas_motivos(motivos):
+def _linhas_motivos(motivos, linha):
     if not motivos:
         return ["  (nenhum)"]
     if isinstance(motivos, dict):
@@ -600,13 +636,13 @@ def _linhas_motivos(motivos):
     else:
         pares = [(m[0], m[1]) if isinstance(m, (list, tuple)) and len(m) == 2 else (m, None)
                  for m in motivos]
-    linhas = [f"  - {_linha(k)}" + ("" if n is None else f": {_linha(n, 20)}") for k, n in pares[:40]]
+    linhas = [f"  - {linha(k)}" + ("" if n is None else f": {linha(n, 20)}") for k, n in pares[:40]]
     if len(pares) > 40:
         linhas.append(f"  ... e mais {len(pares) - 40}")
     return linhas
 
 
-def _linhas_testes(diagnostico):
+def _linhas_testes(diagnostico, linha):
     linhas = []
     for d in diagnostico or ():
         if isinstance(d, dict):
@@ -616,40 +652,45 @@ def _linhas_testes(diagnostico):
         else:
             nome, ok, det = d, None, ""
         marca = "OK  " if ok is True else "ERRO" if ok is False else "--  "
-        linhas.append(f"  {marca}  {_linha(nome, 80)}" + (f": {_linha(det)}" if det not in (None, "") else ""))
+        linhas.append(f"  {marca}  {linha(nome, 80)}" + (f": {linha(det)}" if det not in (None, "") else ""))
     return linhas or ["  (não executado)"]
 
 
-def _linhas_extras(extras):
+def _linhas_extras(extras, linha):
     if not extras:
         return []
     pares = extras.items() if isinstance(extras, dict) else (
         e if isinstance(e, (list, tuple)) and len(e) == 2 else (e, None) for e in extras)
-    return ["", "Extras:"] + [f"  {_linha(k, 60)}" + ("" if v is None else f": {_linha(v)}")
+    return ["", "Extras:"] + [f"  {linha(k, 60)}" + ("" if v is None else f": {linha(v)}")
                               for k, v in pares]
 
 
 def texto_diagnostico(versao, plataforma, motivos, diagnostico, extras=None, *, segredos=(), agora=None):
     """Bloco de texto simples para colar no suporte. Senhas, tokens e a pasta do usuário saem ocultos."""
     agora = (agora or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    if isinstance(segredos, str):
+        segredos = [segredos]
+    proprios = {v for s in segredos or () if s for v in _variantes(str(s))}
+
+    def linha(valor, limite=300):
+        # Ocultar antes de cortar evita deixar um prefixo do segredo ao final da linha.
+        return _linha(limpar(valor, True, extras=proprios), limite)
+
     linhas = [
         "=== QT Radar | diagnóstico (senhas e tokens aparecem como ****) ===",
-        f"Programa: QT Radar {_linha(versao, 20)} | {_linha(plataforma, 40)}",
+        f"Programa: QT Radar {linha(versao, 20)} | {linha(plataforma, 40)}",
         f"Sistema: {_nome_sistema()}",
         f"Hora UTC: {agora:%Y-%m-%d %H:%M:%S} | relógio do computador: {agora.astimezone():%d/%m/%Y %H:%M:%S %z}",
         "",
         "Motivos:",
-        *_linhas_motivos(motivos),
+        *_linhas_motivos(motivos, linha),
         "",
         "Teste da conexão:",
-        *_linhas_testes(diagnostico),
-        *_linhas_extras(extras),
+        *_linhas_testes(diagnostico, linha),
+        *_linhas_extras(extras, linha),
         "=== fim ===",
     ]
-    if isinstance(segredos, str):
-        segredos = [segredos]
-    proprios = {v for s in segredos or () if s for v in _variantes(str(s))}
-    return limpar(mascarar("\n".join(linhas), proprios), ocultar_pasta_usuario=True)
+    return limpar("\n".join(linhas), ocultar_pasta_usuario=True, extras=proprios)
 
 
 def _crlf(texto):
@@ -780,13 +821,43 @@ def _ler(caminho):
         return b""
 
 
+def _apagar_ficha(caminho):
+    """Apaga a ficha. No Windows, insiste um pouco se outro programa estiver lendo o arquivo."""
+    for _ in range(5):
+        try:
+            caminho.unlink()
+            return
+        except PermissionError:
+            time.sleep(0.02)
+        except OSError:
+            return
+
+
+def _bloquear_arquivo(fd):
+    """Trava nativa de tentativa única, liberada pelo sistema se o processo cair."""
+    if os.name == "nt":
+        import msvcrt
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 class Trava:
-    """Arquivo <pasta>/qt_radar.lock com PID e hora de início de quem está rodando."""
+    """Trava nativa e ficha compatível com as versões anteriores.
+
+    O arquivo .guard é permanente. O bloqueio dura apenas enquanto seu descritor está aberto.
+    Assim uma rodada demorada não perde a exclusividade por causa do relógio.
+    A ficha com "guarda" foi escrita por quem segurava o .guard. Se o .guard está livre, ela é sobra
+    (no Windows, apagar falha se alguém estiver lendo) e não pode prender o programa por 2 horas.
+    """
 
     def __init__(self, pasta, validade=VALIDADE_TRAVA):
         self.caminho = Path(pasta) / NOME_TRAVA
         self.validade = validade
         self.ficha = None
+        self._guard = None
 
     def _idade(self, info):
         inicio = _data(info.get("inicio")) if info else None
@@ -800,6 +871,8 @@ class Trava:
     def velha(self, bruto):
         """Trava abandonada: mais velha que a validade, PID que não existe ou arquivo ilegível antigo."""
         info = _ficha(bruto)
+        if info and info.get("guarda") is True:
+            return True
         idade = self._idade(info)
         if idade is None:
             return False
@@ -818,12 +891,32 @@ class Trava:
 
     def adquirir(self):
         self.caminho.parent.mkdir(parents=True, exist_ok=True)
+        # Serializa também a retomada de fichas abandonadas entre duas novas execuções.
+        if self._guard is not None:
+            raise JaEmExecucao(self._mensagem(_ler(self.caminho)), self.caminho)
+        guard = self.caminho.with_name(self.caminho.name + ".guard")
+        fd = os.open(guard, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            try:
+                _bloquear_arquivo(fd)
+            except OSError as e:
+                if e.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                raise JaEmExecucao(self._mensagem(_ler(self.caminho)), self.caminho) from None
+            self._registrar()
+            self._guard = fd
+            return self
+        finally:
+            if self._guard is None:
+                os.close(fd)
+
+    def _registrar(self):
         ficha = {"pid": os.getpid(), "inicio": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                 "criado": _criacao_processo(os.getpid()), "marca": uuid.uuid4().hex}
+                 "criado": _criacao_processo(os.getpid()), "marca": uuid.uuid4().hex, "guarda": True}
         bruto = None
         for tentativa in (1, 2):
             try:
-                fd = os.open(self.caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                fd = os.open(self.caminho, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             except FileExistsError:
                 bruto = _ler(self.caminho)
                 if bruto is None:
@@ -832,7 +925,7 @@ class Trava:
                     if _ler(self.caminho) == bruto:  # ninguém mexeu desde a leitura
                         with suppress(FileNotFoundError):
                             self.caminho.unlink()
-                        _log.info("Trava antiga retomada: %s", _linha(bruto.decode("utf-8", "replace"), 200))
+                        _log.info("Trava antiga retomada.")
                     continue
                 break
             try:
@@ -843,24 +936,46 @@ class Trava:
                     self.caminho.unlink()
                 raise
             self.ficha = ficha
-            return self
+            return
         raise JaEmExecucao(self._mensagem(bruto), self.caminho)
 
     def liberar(self):
         """Apaga a trava só se ainda for nossa (outra execução pode tê-la retomado)."""
-        if self.ficha is None:
+        if self._guard is None:
             return
-        bruto = _ler(self.caminho)
-        if bruto and (_ficha(bruto) or {}).get("marca") == self.ficha["marca"]:
-            with suppress(OSError):
-                self.caminho.unlink()
-        self.ficha = None
+        try:
+            bruto = _ler(self.caminho)
+            if bruto and (_ficha(bruto) or {}).get("marca") == self.ficha["marca"]:
+                _apagar_ficha(self.caminho)
+        finally:
+            os.close(self._guard)
+            self._guard = self.ficha = None
+
+
+def _adquirir_com_espera(t, espera, cancelar):
+    """Tenta por até `espera` segundos. Sem espera, uma tentativa só, com o erro dela."""
+    limite = time.monotonic() + max(0.0, float(espera or 0))
+    while True:
+        try:
+            return t.adquirir()
+        except (JaEmExecucao, PermissionError):  # no Windows, a ficha sendo apagada dá PermissionError
+            resta = limite - time.monotonic()
+            if resta <= 0 or (cancelar is not None and cancelar.is_set()):
+                raise
+            pausa = min(PASSO_TRAVA, resta)
+            if cancelar is None:
+                time.sleep(pausa)
+            elif cancelar.wait(pausa):
+                raise
 
 
 @contextmanager
-def trava(pasta, validade=VALIDADE_TRAVA):
-    """with trava(pasta): ... impede duas buscas ao mesmo tempo (JaEmExecucao na segunda)."""
-    t = Trava(pasta, validade).adquirir()
+def trava(pasta, validade=VALIDADE_TRAVA, espera=0, cancelar=None):
+    """with trava(pasta): ... impede duas buscas ao mesmo tempo (JaEmExecucao na segunda).
+
+    espera: por até quantos segundos insistir antes do JaEmExecucao. Zero é uma tentativa só.
+    cancelar: threading.Event. Se for acionado durante a espera, desiste com JaEmExecucao."""
+    t = _adquirir_com_espera(Trava(pasta, validade), espera, cancelar)
     try:
         yield t
     finally:

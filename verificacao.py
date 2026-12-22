@@ -1,7 +1,8 @@
-"""Verificação de ofertas do QT Radar: separa oferta real de oferta fajuta.
+"""Triagem de preços do QT Radar.
 
-Só biblioteca padrão, sem rede e sem depender de ``qt_radar``. O módulo não
-posta nada: só classifica o que o painel vai mostrar.
+Usa a biblioteca padrão e roda sem rede. A avaliação se limita aos dados
+recebidos. A conferência de vendedor, estoque, frete e cupom ocorre à parte.
+O valor da comissão não influencia a triagem.
 
 Uso
 ---
@@ -9,42 +10,45 @@ Uso
     r = avaliar(produto, hist, tema="air fryer")
     # {"nivel": "verificada" | "provavel" | "suspeita", "motivos": [...], "pontos": 0-100}
 
-``produto`` (todas as chaves são opcionais):
-    preco (centavos, int; priceMin), teto (centavos; priceMax), desconto (% anunciado
-    pela loja), nota, vendas, nome, loja, tipo_loja (int, lista de int ou None) e
-    comissao (%). ``produto_shopee(node)`` monta esse dicionário a partir de um nó
-    do ``productOfferV2``.
-``hist``: menor preço de cada dia, ``{"AAAA-MM-DD": centavos}``. Pode ou não trazer
-    o dia de hoje: o valor de hoje é sempre ignorado na comparação (o preço atual é
-    o do produto) e só vale a janela [hoje - 30 dias, hoje).
+O campo ``preco`` deve trazer o preço atual em centavos inteiros. Opcionais
+são ``teto`` (priceMax em centavos), ``variantes`` (bool), desconto anunciado,
+nota, vendas, nome e tipo_loja (número ou lista). A função
+``produto_shopee(node)`` converte os dados de ``productOfferV2``.
+``hist`` reúne a mínima diária em ``{"AAAA-MM-DD": centavos}``. Só vale a
+janela [hoje - 30 dias, hoje). A mínima de hoje pode já ter expirado.
 
 Níveis e pontos
 ---------------
 * suspeita (0 a 29 pontos): pelo menos um alerta abaixo. Os motivos listam só os alertas.
-* provavel (30 a 79): nenhum alerta, mas o preço ainda não foi confirmado pelo histórico.
-* verificada (80 a 100): nenhum alerta e o histórico confirma a queda.
+* provavel (30 a 79): faltam evidências de queda, ou a opção exata está indefinida.
+* verificada (80 a 100): preço único sem alertas e histórico que confirma a queda.
 Ordenar por ``pontos`` mantém os níveis em ordem.
 
 Regras (limiares nas constantes logo abaixo; ajustados com bom senso)
 --------------------------------------------------------------------
 "Mediana" é a mediana dos menores preços diários dos dias anteriores na janela.
 
-Verificada: pelo menos 7 dias de histórico, preço atual pelo menos 10% abaixo da
-mediana e no máximo 3% acima do menor preço da janela.
+O selo exige pelo menos sete dias distintos, preço atual pelo menos 10% abaixo
+da mediana e no máximo 3% acima do menor preço observado. A mensagem informa
+quantos dias foram efetivamente monitorados, mesmo com lacunas no histórico.
 
 Suspeita (basta uma):
 1. Desconto anunciado de 80% ou mais.
 2. Preço isca de variação: priceMax / priceMin >= 3 (a opção barata costuma ser
-   acessório ou outro modelo). De 1,5 a 3 vira só aviso (-5 pontos).
+   acessório ou outro modelo). Variações menores ainda precisam de conferência
+   e razões de 1,5 até menos de 3 perdem cinco pontos. Faixa invertida é suspeita.
+   Se o integrador envia o campo teto em branco, falta confirmar o preço único.
 3. Preço acima do normal: com 3+ dias de histórico, o preço atual está mais de 10%
-   acima da mediana. Não é oferta.
+   acima da mediana. A partir de sete dias, preço igual ou superior à mediana
+   já exclui o anúncio das oportunidades por falta de economia observada.
 4. Pico artificial: nos últimos 7 dias o preço chegou a 20% ou mais acima da mediana
    dos dias anteriores (pelo menos 3 dias entre 8 e 30 dias atrás) e hoje "caiu" só
    para perto do normal (não ficou nem 5% abaixo dele).
 5. Desconto inflado: a loja anuncia 30% ou mais, há 3+ dias de histórico e o preço
    atual não está nem 10% abaixo da mediana (o "preço antes" não existiu). Quando a
    queda real existe mas é bem menor que a anunciada (15 pontos percentuais ou mais),
-   vira só aviso, sem bônus de desconto e com -5 pontos.
+   vira aviso, sem bônus de desconto, com -5 pontos e sem o selo "verificada" (no
+   máximo "provável"). Sem histórico de 3 dias, o desconto anunciado não rende bônus.
 6. Fora do tema: o nome não tem nenhuma palavra significativa do tema. Acentos e
    maiúsculas são ignorados; plural simples vira singular (fones, aspiradores, robôs,
    botões, portáteis); ignora palavras de até 2 letras, números e ligações
@@ -57,12 +61,12 @@ Suspeita (basta uma):
    "Fone Bluetooth compatível com iPhone" não é.
 8. Termo de isca no nome: brinde, sorteio, rifa, réplica, imitação, 1ª linha,
    1° linha, primeira linha (também no plural).
-9. Nota abaixo de 4,5 ou menos de 50 vendas, quando informadas (nota 0 = não informada).
+9. Menos de 50 vendas ou, fora da Shopee, nota abaixo de 4,5 quando informada.
+   Na Shopee, a coleta verifica o vendedor separadamente. A nota do produto
+   só contribui para a pontuação.
 
-Provável: o resto. Base 30 + bônus: loja oficial/Mall +12, Preferida+ +9,
-Preferida +6; nota >= 4,8 +10 (>= 4,5 +4); 500+ vendas +10 (50+ +3); desconto
-anunciado entre 10% e 60% +6; comissão >= 10% +10 (>= 7% +5); queda real com 7+ dias
-de histórico até +5. Teto 79.
+A faixa provável parte de 30 pontos e tem teto de 79. Os bônus consideram
+loja, nota, vendas, desconto anunciado e queda observada.
 
 Campos da Open API de afiliados da Shopee (``productOfferV2``)
 ------------------------------------------------------------
@@ -112,7 +116,7 @@ Suposições (não confirmadas):
 """
 from collections.abc import Iterable
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 import re
 from statistics import median
 import unicodedata
@@ -138,7 +142,6 @@ ISCA_VARIACAO = 3
 AVISO_VARIACAO = Decimal("1.5")
 NOTA_MIN, NOTA_BOA = Decimal("4.5"), Decimal("4.8")
 VENDAS_MIN, VENDAS_BOAS = 50, 500
-COMISSAO_BOA, COMISSAO_ALTA = 7, 10
 
 LOJAS = {1: ("Loja oficial", 12), 4: ("Loja Preferida+", 9), 2: ("Loja Preferida", 6)}
 
@@ -232,7 +235,11 @@ def _pct(n):
     n = Decimal(n)
     if n == n.to_integral_value() or n >= 10:
         return f"{n.quantize(Decimal(1), rounding=ROUND_HALF_UP)}%"
-    return f"{n.quantize(Decimal('0.1'), rounding=ROUND_HALF_UP)}%".replace(".", ",")
+    # Uma queda de 9,99% pertence à faixa abaixo de 10%, mesmo na mensagem.
+    if 0 < n < Decimal("0.01"):
+        return "menos de 0,01%"
+    pequeno = n.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+    return f"{pequeno:f}".rstrip("0").rstrip(".").replace(".", ",") + "%"
 
 
 def _inteiro_br(n):
@@ -306,6 +313,11 @@ def _alerta_tema(nome, tema):
     return None
 
 
+def tema_confere(nome, tema):
+    """True se o nome fala do tema e não é acessório dele. Serve para um item achado por mais de um tema."""
+    return _alerta_tema(str(nome or ""), str(tema or "")) is None
+
+
 def _alerta_isca(nome):
     toks = [_formas(t) for t in _tokens(nome)]
     for termo, rotulo in ISCAS:
@@ -323,22 +335,22 @@ def avaliar(produto: dict, hist: dict[str, int], tema: str | None = None,
     """Classifica uma oferta. Veja as regras no docstring do módulo."""
     p = produto if isinstance(produto, dict) else {}
     hoje = _data(hoje) if hoje is not None else datetime.now(FUSO).date()
+    if hoje is None:
+        return {"nivel": "suspeita", "motivos": ["Data de consulta inválida"], "pontos": 0}
     dias = _historico(hist if isinstance(hist, dict) else {}, hoje)
     preco = _centavos(p.get("preco"))
-    if preco is None and isinstance(hist, dict):
-        preco = _centavos(hist.get(hoje.isoformat()))
     if preco is None:
-        return {"nivel": "suspeita", "motivos": ["Sem preço informado: não dá para conferir"],
+        return {"nivel": "suspeita", "motivos": ["Falta o preço da consulta atual"],
                 "pontos": 0}
 
     teto = _centavos(p.get("teto"))
+    faixa_incompleta = "teto" in p and teto is None
+    variantes = bool(p.get("variantes")) or (teto is not None and teto > preco)
     desconto = _dec(p.get("desconto"))
     desconto = desconto if desconto is not None and 0 < desconto < 100 else None
     nota = _dec(p.get("nota"))
     nota = nota if nota is not None and nota > 0 else None
     vendas = _inteiro(p.get("vendas"))
-    comissao = _dec(p.get("comissao"))
-    comissao = comissao if comissao is not None and comissao > 0 else None
     nome = str(p.get("nome") or "")
 
     alertas, avisos, penalidade = [], [], 0
@@ -347,18 +359,22 @@ def avaliar(produto: dict, hist: dict[str, int], tema: str | None = None,
     # 1-2. desconto absurdo e preço isca de variação
     if desconto is not None and desconto >= DESCONTO_IRREAL:
         alertas.append(f"Desconto de {_pct(desconto)} é bom demais para ser verdade")
-    if teto and teto > preco:
+    if teto and teto < preco:
+        alertas.append("Preço máximo inferior ao mínimo. Confira os dados do anúncio.")
+    elif teto and teto > preco:
         if teto >= preco * ISCA_VARIACAO:
             alertas.append(f"Preço isca: vai de {_brl(preco)} a {_brl(teto)}; "
                            "o valor baixo deve ser outra opção ou acessório")
-        elif teto >= precos * AVISO_VARIACAO:
+        else:
             avisos.append(f"Preço muda conforme a opção: {_brl(preco)} a {_brl(teto)}")
-            penalidade += 5
+            if teto >= precos * AVISO_VARIACAO:
+                penalidade += 5
 
     # 3-5. histórico
     n = len(dias)
     mediana = minimo = real = None
-    desconto_ok = desconto is not None
+    # Sem histórico para comparar, o desconto anunciado não vale bônus nem prova de nada.
+    desconto_ok = desconto is not None and n >= DIAS_COMPARAR
     if n >= DIAS_COMPARAR:
         mediana = Decimal(str(median(dias.values())))
         minimo = min(dias.values())
@@ -375,14 +391,22 @@ def avaliar(produto: dict, hist: dict[str, int], tema: str | None = None,
             alertas.append(f"Preço subiu nos últimos dias (até {_brl(max(recentes))}) e “caiu” "
                            f"só até o normal ({_brl(_redondo(normal))}): falsa queda")
             desconto_ok = False
-        elif desconto is not None and desconto >= DESCONTO_INFLADO and precos >= mediana * QUEDA_VERIFICADA:
-            alertas.append(f"Desconto inflado: a loja anuncia {_pct(desconto)}, mas nos últimos "
-                           f"{n} dias o preço já era {_brl(_redondo(mediana))}")
+        elif desconto is not None and desconto >= DESCONTO_INFLADO and precos > mediana * QUEDA_VERIFICADA:
+            alertas.append(f"Desconto inflado. Loja anuncia {_pct(desconto)} e a mediana dos "
+                           f"{n} dias monitorados foi {_brl(_redondo(mediana))}.")
+            desconto_ok = False
+        elif n >= DIAS_VERIFICAR and precos >= mediana:
+            alertas.append(f"Sem economia frente à mediana dos {n} dias monitorados "
+                           f"({_brl(_redondo(mediana))}).")
             desconto_ok = False
         elif desconto is not None and real > 0 and desconto - real * 100 >= DIFERENCA_DESCONTO:
             avisos.append(f"A loja anuncia {_pct(desconto)}, mas a queda real foi de {_pct(real * 100)}")
             desconto_ok = False
             penalidade += 5
+    # Desconto anunciado bem maior que a queda real impede o selo, mesmo que a penalidade
+    # não derrube a pontuação (o piso de 80 pontos da faixa verificada não a apagaria).
+    descolado = (desconto is not None and real is not None and real > 0
+                 and desconto - real * 100 >= DIFERENCA_DESCONTO)
 
     # 6-8. nome
     if tema and str(tema).strip():
@@ -395,7 +419,7 @@ def avaliar(produto: dict, hist: dict[str, int], tema: str | None = None,
         alertas.append(alerta)
 
     # 9. reputação
-    if nota is not None and nota < NOTA_MIN:
+    if p.get("origem") != "shopee" and nota is not None and nota < NOTA_MIN:
         alertas.append(f"Nota baixa: {nota:.1f} (mínimo 4,5)".replace(".", ",", 1))
     if vendas is not None and vendas < VENDAS_MIN:
         alertas.append(f"Poucas vendas: {vendas} (mínimo {VENDAS_MIN})")
@@ -410,7 +434,8 @@ def avaliar(produto: dict, hist: dict[str, int], tema: str | None = None,
             break
     if nota is not None and nota >= NOTA_BOA:
         qualidade += 10
-        positivos.append(f"Nota {nota:.1f}".replace(".", ","))
+        rotulo = "Nota do produto" if p.get("origem") == "shopee" else "Nota"
+        positivos.append(f"{rotulo} {nota:.1f}".replace(".", ","))
     elif nota is not None and nota >= NOTA_MIN:
         qualidade += 4
     if vendas is not None and vendas >= VENDAS_BOAS:
@@ -421,35 +446,34 @@ def avaliar(produto: dict, hist: dict[str, int], tema: str | None = None,
     if desconto_ok and 10 <= desconto <= 60:
         qualidade += 6
         positivos.append(f"Desconto anunciado de {_pct(desconto)}")
-    if comissao is not None and comissao >= COMISSAO_ALTA:
-        qualidade += 10
-        positivos.append(f"Comissão alta: {_pct(comissao)}")
-    elif comissao is not None and comissao >= COMISSAO_BOA:
-        qualidade += 5
-        positivos.append(f"Comissão de {_pct(comissao)}")
 
     if alertas:
         pontos = _redondo(qualidade / 4) + 15 - 10 * (len(alertas) - 1)
         return {"nivel": "suspeita", "motivos": alertas, "pontos": max(0, min(29, pontos))}
 
     queda = real * 100 if real is not None else Decimal(0)
-    if n >= DIAS_VERIFICAR and precos <= mediana * QUEDA_VERIFICADA and preco <= minimo * FOLGA_MINIMO:
+    if (not variantes and not faixa_incompleta and not descolado and n >= DIAS_VERIFICAR
+            and precos <= mediana * QUEDA_VERIFICADA and preco <= minimo * FOLGA_MINIMO):
         if preco <= minimo:
-            principal = (f"Menor preço em 30 dias: {_brl(preco)} (mediana {_brl(_redondo(mediana))}, "
-                         f"{_pct(queda)} abaixo)")
+            principal = (f"Menor preço frente aos {n} dias monitorados. {_brl(preco)} fica "
+                         f"{_pct(queda)} abaixo da mediana de {_brl(_redondo(mediana))}.")
         else:
-            principal = (f"Quase o menor preço em 30 dias: {_brl(preco)} (mínimo {_brl(minimo)}, "
-                         f"mediana {_brl(_redondo(mediana))})")
+            principal = (f"Quase o menor preço frente aos {n} dias monitorados. {_brl(preco)} "
+                         f"(mínimo {_brl(minimo)}, mediana {_brl(_redondo(mediana))})")
         pontos = 80 + min(10, float(queda) / 3) + qualidade / 5 - penalidade
         return {"nivel": "verificada", "motivos": [principal, *avisos, *positivos],
                 "pontos": max(80, min(100, _redondo(pontos)))}
 
-    if n == 0:
+    if variantes:
+        historia = "Confira a opção exata. Há variações de preço neste anúncio."
+    elif faixa_incompleta:
+        historia = "Sem preço máximo válido. Confira se o valor pertence à opção desejada."
+    elif n == 0:
         historia = f"Sem histórico de preço ainda (precisa de {DIAS_VERIFICAR} dias para confirmar)"
     elif n < DIAS_VERIFICAR:
         historia = f"Histórico curto: {n} de {DIAS_VERIFICAR} dias para confirmar o preço"
     elif queda >= 10:
-        historia = (f"{_pct(queda)} abaixo do comum, mas já esteve mais barato no mês "
+        historia = (f"{_pct(queda)} abaixo do comum, mas já esteve mais barato nos {n} dias monitorados "
                     f"({_brl(minimo)})")
     elif queda > 0:
         historia = f"Pouca queda: {_pct(queda)} abaixo do comum ({_brl(_redondo(mediana))})"
@@ -501,7 +525,7 @@ def produto_shopee(node: dict) -> dict:
         fim = None
     categorias = n.get("productCatIds")
     return {
-        "preco": reais(n.get("priceMin")), "teto": reais(n.get("priceMax")),
+        "origem": "shopee", "preco": reais(n.get("priceMin")), "teto": reais(n.get("priceMax")),
         "desconto": _dec(n.get("priceDiscountRate")), "nota": _dec(n.get("ratingStar")),
         "vendas": _inteiro(n.get("sales")), "nome": str(n.get("productName") or ""),
         "loja": str(n.get("shopName") or ""), "tipo_loja": n.get("shopType"),

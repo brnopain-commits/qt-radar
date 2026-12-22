@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -194,6 +195,26 @@ class Registro(unittest.TestCase):
         for vazado in ("99887766554433", "abc123", "zzz9"):
             self.assertNotIn(vazado, t)
 
+    def test_log_mascara_cabecalhos_e_campos_sem_registro_previo(self):
+        logger = rotina.configurar_log(self.pasta)
+        logger.warning("Authorization: SHA256 Credential=identidade, Timestamp=123, Signature=meuvalor")
+        logger.warning("Cookie: sessao=qualquer; carrinho=confidencial")
+        logger.warning("env SHOPEE_APP_SECRET=umvalor ML_ACCESS_TOKEN=outrovalor")
+        logger.warning("%r", {"segredo": "com espacos", "app_id": "840638", "status": 503})
+        logger.warning("HTTP 429 em /url?session_id=sessaoTeste&api_key=chaveTeste")
+        logger.warning("Programa em %s", Path.home() / "qt.exe")
+        t = self.ler()
+        for vazado in ("identidade", "meuvalor", "qualquer", "confidencial", "umvalor", "outrovalor",
+                       "espacos", "840638", "sessaoTeste", "chaveTeste", str(Path.home())):
+            self.assertNotIn(vazado, t)
+        self.assertIn("HTTP 429", t)
+        self.assertIn("503", t)
+
+    def test_formato_incorreto_nao_grava_argumentos(self):
+        logger = rotina.configurar_log(self.pasta)
+        logger.error("Faltou o marcador", "valorPrivado")
+        self.assertNotIn("valorPrivado", self.ler())
+
     def test_pasta_dados(self):
         with mock.patch.dict(os.environ, {"APPDATA": str(self.pasta)}):
             self.assertEqual(rotina.pasta_dados(), self.pasta / "QT Radar")
@@ -335,6 +356,15 @@ class Listar(ComWindowsSimulado):
 
 
 class Desagendar(ComWindowsSimulado):
+    def test_nao_toca_em_nomes_parecidos(self):
+        nomes = ["QT Radar Backup", "QT Radar 28h15", "QT Radar 00h61", "QT Radar 00h10 copia"]
+        csv_ = "".join(f'"\\{nome}","N/D","Pronto"\n' for nome in nomes)
+        self.responder = lambda cmd, kw: concluido(csv_.encode("utf-8"))
+        self.assertEqual(rotina.desagendar(), 0)
+        with self.assertRaises(rotina.ErroRotina):
+            rotina._apagar(nomes[0])
+        self.assertFalse(any("/Delete" in cmd for cmd in self.comandos()))
+
     def test_apaga_so_as_do_qt_radar(self):
         self.responder = lambda cmd, kw: concluido(CSV_TAREFAS.encode("cp850") if "/Query" in cmd else b"")
         self.assertEqual(rotina.desagendar(), 2)
@@ -461,6 +491,17 @@ class Diagnostico(unittest.TestCase):
         for esperado in ("  - sem comissão\n", "  - nota baixa: 2", "  OK    Busca: ok", "  Temas: air fryer"):
             self.assertIn(esperado, texto)
 
+    def test_corte_nao_revela_inicio_de_segredo(self):
+        registrado = "MinhaSenhaSecreta123"
+        explicito = "OutroValorParticular"
+        texto = rotina.texto_diagnostico(
+            "2.4", "Shopee", ["x" * 290 + registrado],
+            [("y" * 70 + explicito, False, "z" * 290 + registrado)],
+            extras={"detalhe": "x" * 290 + explicito}, segredos=[explicito])
+        self.assertNotIn("MinhaSenha", texto)
+        self.assertNotIn("OutroValor", texto)
+        self.assertIn("ERRO", texto)
+
 
 class AreaTransferencia(ComWindowsSimulado):
     def test_clip_com_utf16_e_bom(self):
@@ -485,6 +526,53 @@ class AreaTransferencia(ComWindowsSimulado):
     def test_tudo_falha(self):
         self.responder = lambda cmd, kw: concluido(codigo=1)
         self.assertFalse(rotina.copiar_area_transferencia("x"))
+
+
+class Escopos(unittest.TestCase):
+    """Duas operações ao mesmo tempo: o fim de uma não desmascara a outra."""
+
+    def setUp(self):
+        rotina.esquecer_segredos()
+        self.addCleanup(rotina.esquecer_segredos)
+
+    def test_cada_um_esquece_so_o_seu(self):
+        rotina.registrar_segredo("segredo-global")
+        with rotina.escopo_segredos():
+            rotina.registrar_segredo("segredo-externo")
+            with rotina.escopo_segredos():
+                rotina.registrar_segredo("segredo-interno")
+                rotina.registrar_segredo("segredo-externo")  # a mesma conta nas duas
+                self.assertEqual(rotina.limpar("segredo-externo segredo-interno"), "**** ****")
+            self.assertEqual(rotina.limpar("segredo-externo segredo-interno"), "**** segredo-interno")
+            rotina.esquecer_segredos()
+            self.assertEqual(rotina.limpar("segredo-externo segredo-global"), "**** segredo-global")
+        self.assertEqual(rotina.segredos_registrados(), frozenset())
+
+    def test_outra_thread(self):
+        dentro, sair = threading.Event(), threading.Event()
+
+        def visita():
+            with rotina.escopo_segredos():
+                rotina.registrar_segredo("segredo-da-visita")
+                dentro.set()
+                sair.wait(5)
+
+        t = threading.Thread(target=visita)
+        t.start()
+        self.assertTrue(dentro.wait(5))
+        with rotina.escopo_segredos():
+            rotina.registrar_segredo("segredo-da-busca")
+        rotina.esquecer_segredos()
+        self.assertEqual(rotina.limpar("segredo-da-visita segredo-da-busca"), "**** segredo-da-busca")
+        sair.set()
+        t.join()
+        self.assertEqual(rotina.limpar("segredo-da-visita"), "segredo-da-visita")
+
+    def test_erro_dentro_do_escopo(self):
+        with self.assertRaises(KeyError), rotina.escopo_segredos():
+            rotina.registrar_segredo("segredo-com-erro")
+            raise KeyError
+        self.assertEqual(rotina.segredos_registrados(), frozenset())
 
 
 # ------------------------------------------------------------------- trava
@@ -515,6 +603,30 @@ class Travas(unittest.TestCase):
         self.assertFalse(self.arquivo.exists())
         with rotina.trava(self.pasta):
             pass  # liberada: entra de novo
+
+    def test_trava_nativa_mesmo_com_ficha_expirada(self):
+        with rotina.trava(self.pasta) as dono:
+            with self.assertRaises(rotina.JaEmExecucao):
+                dono.adquirir()
+            with self.assertRaises(rotina.JaEmExecucao), rotina.trava(self.pasta, validade=timedelta(0)):
+                pass
+            self.assertTrue(self.arquivo.is_file())
+
+    def test_sistema_libera_trava_apos_encerramento_inesperado(self):
+        codigo = ("import sys, os, rotina; t = rotina.Trava(sys.argv[1]).adquirir(); os._exit(0)")
+        subprocess.run([sys.executable, "-B", "-c", codigo, str(self.pasta)],
+                       cwd=Path(rotina.__file__).parent, check=True, timeout=15)
+        self.assertTrue(self.arquivo.exists())
+        with rotina.trava(self.pasta):
+            self.assertTrue(self.arquivo.is_file())
+        self.assertFalse(self.arquivo.exists())
+
+    def test_falha_de_escrita_nao_prende_a_proxima_execucao(self):
+        with mock.patch.object(rotina.json, "dump", side_effect=OSError("disco cheio")), \
+                self.assertRaises(OSError), rotina.trava(self.pasta):
+            pass
+        with rotina.trava(self.pasta):
+            self.assertTrue(self.arquivo.is_file())
 
     def test_trava_velha_por_idade(self):
         inicio = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
@@ -562,6 +674,67 @@ class Travas(unittest.TestCase):
             self.escrever({"pid": os.getpid(), "inicio": datetime.now(timezone.utc).isoformat(),
                            "marca": "de-outro"})
         self.assertTrue(self.arquivo.exists())
+
+    def test_sem_espera_falha_na_primeira_tentativa(self):
+        with rotina.trava(self.pasta), mock.patch.object(rotina.time, "sleep", side_effect=AssertionError):
+            for extra in ({}, {"espera": 0}, {"espera": None}, {"espera": -1}):
+                with self.assertRaises(rotina.JaEmExecucao), rotina.trava(self.pasta, **extra):
+                    pass
+
+    def test_espera_consegue_quando_liberam(self):
+        dona = rotina.Trava(self.pasta).adquirir()
+        solta = threading.Timer(0.3, dona.liberar)
+        solta.start()
+        self.addCleanup(solta.join)
+        inicio = time.monotonic()
+        with rotina.trava(self.pasta, espera=1) as t:
+            gasto = time.monotonic() - inicio
+            self.assertTrue(self.arquivo.is_file())
+            self.assertIsNotNone(t.ficha)
+        self.assertTrue(0.25 <= gasto < 0.9, gasto)
+        self.assertFalse(self.arquivo.exists())
+
+    def test_espera_estourada_da_o_mesmo_erro(self):
+        with rotina.trava(self.pasta):
+            inicio = time.monotonic()
+            with self.assertRaisesRegex(rotina.JaEmExecucao, "já está rodando") as cm, \
+                    rotina.trava(self.pasta, espera=0.3):
+                pass
+            self.assertTrue(0.25 <= time.monotonic() - inicio < 1.5)
+            self.assertEqual(cm.exception.caminho, self.arquivo)
+
+    def test_cancelar_interrompe_a_espera(self):
+        cancelar, quando = threading.Event(), []
+
+        def acionar():
+            quando.append(time.monotonic())
+            cancelar.set()
+
+        with rotina.trava(self.pasta):
+            aciona = threading.Timer(0.15, acionar)
+            aciona.start()
+            self.addCleanup(aciona.join)
+            with self.assertRaises(rotina.JaEmExecucao), rotina.trava(self.pasta, espera=20, cancelar=cancelar):
+                pass
+            self.assertLess(time.monotonic() - quando[0], 0.3)
+        with rotina.trava(self.pasta, espera=5, cancelar=threading.Event()):
+            pass
+
+    def test_erro_dentro_do_bloco_nao_e_repetido(self):
+        voltas = []
+        with self.assertRaises(PermissionError), rotina.trava(self.pasta, espera=1):
+            voltas.append(1)
+            raise PermissionError
+        self.assertEqual(voltas, [1])
+        self.assertFalse(self.arquivo.exists())
+
+    def test_ficha_presa_por_outro_leitor_nao_bloqueia_a_proxima(self):
+        """No Windows, apagar falha enquanto alguém lê. A sobra não pode prender o programa por 2 h."""
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError), rotina.trava(self.pasta):
+            pass
+        self.assertTrue(self.arquivo.exists())
+        with rotina.trava(self.pasta) as t:
+            self.assertEqual(json.loads(self.arquivo.read_text(encoding="utf-8"))["marca"], t.ficha["marca"])
 
     def test_trava_viva_bloqueia(self):
         self.escrever({"pid": os.getppid(), "inicio": datetime.now(timezone.utc).isoformat(), "marca": "x"})

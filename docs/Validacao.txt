@@ -1,0 +1,13 @@
+﻿QT Radar 2.6.0
+Windows x64. Python 3.12, Qt e PySide6 Essentials 6.10.3, PyInstaller 6.16.0. Versões e hashes em tools/build-windows.lock.
+
+O que a compilação exige antes de entregar o QT_Radar.exe
+- Ruff e todos os testes aprovados, sem conexão com a Shopee e sem ler a conta. Ficam desligados os que mexeriam no Agendador de Tarefas, na área de transferência ou nas notificações do computador.
+- O executável pronto abre com o suporte HTTPS local, faz as demonstrações das duas lojas, repete a demonstração na janela e liga e desliga o radar automático sem conta em até 3 segundos.
+- A versão em Propriedades > Detalhes é a mesma do programa.
+
+O SHA-256 muda a cada compilação. O valor da sua versão está em SHA256.txt, gerado junto com o executável.
+
+O que nenhum teste confirma
+- Respostas da Shopee na sua conta, limite de consultas e fotos reais.
+- Preço no carrinho, frete, estoque e atribuição da comissão. Isso é conferido por quem vai postar.

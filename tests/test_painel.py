@@ -126,7 +126,7 @@ class Geracao(unittest.TestCase):
         self.assertEqual(json_embutido(html)["itens"][1]["confianca"]["nivel"], "suspeita")
         self.assertIn('id="so-reais" type="checkbox" checked', html)
         self.assertIn('<option value="novas">Novas primeiro</option>', html)
-        for js in ("'Oferta verificada'", "Provável", "Suspeita", "Só novas", "x.nova === true"):
+        for js in ("'Queda verificada'", "Para conferir", "Em quarentena", "Só novas", "x.nova === true"):
             self.assertIn(js, pw.PAINEL_JS)
 
 
@@ -174,7 +174,8 @@ class ElementosNovos(unittest.TestCase):
         self.assertIn("Ocultar já postados (7 dias)", self.html)
 
     def test_chaves_de_armazenamento(self):
-        for k in ("qtradar.postados", "qtradar.modelo", "qtradar.cupom", "qtradar.prefs"):
+        self.assertNotIn("qtradar.cupom", pw.PAINEL_JS)
+        for k in ("qtradar.postados", "qtradar.modelo24", "qtradar.revisoes24", "qtradar.prefs"):
             self.assertIn(k, pw.PAINEL_JS)
 
     def test_modelo_e_aviso(self):

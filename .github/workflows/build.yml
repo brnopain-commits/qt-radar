@@ -1,64 +1,67 @@
-name: Gerar QT_Radar.exe
+name: QT Radar • Windows
 
 on:
+  pull_request:
+  workflow_dispatch:
   push:
     branches: [main]
-  workflow_dispatch:
+    tags: ['v*.*.*']
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
-
-      - name: Qualidade do código (ruff)
-        run: |
-          python -m pip install "ruff>=0.6,<1"
-          ruff check .
-
-      - name: Testes
-        run: python -m unittest discover -s tests -v
-
-      - name: Instalar PyInstaller
-        run: python -m pip install "pyinstaller>=6.10,<7"
-
-      - name: Gerar o executável
-        run: pyinstaller --onefile --console --clean --name QT_Radar qt_radar.py
-
-      - name: Testar o executável (modo demonstração)
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Verificar versão, testar e compilar
         shell: pwsh
         run: |
-          $saida = Join-Path $env:RUNNER_TEMP "qt"
-          .\dist\QT_Radar.exe --demo --loja shopee --saida $saida
-          if ($LASTEXITCODE -ne 0) { throw "Demo Shopee falhou" }
-          .\dist\QT_Radar.exe --demo --loja mercadolivre --saida $saida
-          if ($LASTEXITCODE -ne 0) { throw "Demo Mercado Livre falhou" }
-          foreach ($loja in "Shopee", "MercadoLivre") {
-            if (-not (Test-Path (Join-Path $saida "Demonstracao\$loja\Radar.html"))) { throw "Sem relatório $loja" }
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $versao = python -c "import qt_radar as q; print('v' + q.VERSAO)"
+            if ($LASTEXITCODE -ne 0 -or $env:GITHUB_REF_NAME -cne $versao) { throw 'Tag incompatível com VERSAO' }
           }
-          (Get-FileHash .\dist\QT_Radar.exe -Algorithm SHA256).Hash | Out-File -Encoding ascii dist\SHA256.txt
-          Get-Content dist\SHA256.txt
-
-      - uses: actions/upload-artifact@v4
+          ./tools/compilar_windows.ps1
+      - uses: actions/upload-artifact@v6
         with:
-          name: QT_Radar
+          name: qt-radar-win64
+          if-no-files-found: error
           path: |
             dist/QT_Radar.exe
             dist/SHA256.txt
-
-      - name: Publicar para download
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+            dist/QT_Radar_*.zip
+            docs/Modelo_ML.csv
+  release:
+    needs: windows
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: qt-radar-win64
+          path: entrega
+      - name: Publicar a versão marcada
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $hash = Get-Content dist\SHA256.txt
-          $tag = "v2.3.${{ github.run_number }}"
-          gh release create $tag dist\QT_Radar.exe --title "QT Radar 2.3 (build ${{ github.run_number }})" --notes "Baixe o QT_Radar.exe e abra com dois cliques. SHA256: $hash. Instruções no README."
+          if ($env:GITHUB_REF_NAME -cnotmatch '^v\d+\.\d+\.\d+$') { throw 'Tag inválida' }
+          if ((Get-FileHash 'entrega/dist/QT_Radar.exe' -Algorithm SHA256).Hash -ne (Get-Content 'entrega/dist/SHA256.txt')) { throw 'Falha de integridade' }
+          $pacote = "entrega/dist/QT_Radar_$($env:GITHUB_REF_NAME.Substring(1)).zip"
+          if (-not (Test-Path -LiteralPath $pacote -PathType Leaf)) { throw 'Falta o pacote .zip' }
+          gh release create "$env:GITHUB_REF_NAME" $pacote entrega/dist/QT_Radar.exe entrega/dist/SHA256.txt entrega/docs/Modelo_ML.csv --verify-tag --generate-notes --repo "$env:GITHUB_REPOSITORY"
+          if ($LASTEXITCODE -ne 0) { throw 'Falha na publicação' }

@@ -1,0 +1,11 @@
+﻿QT RADAR 2.6.0   |   WINDOWS 64 BITS
+1. Abra QT_Radar.exe com dois cliques. É o único arquivo que você precisa abrir.
+2. Já usa o QT Radar? Feche o programa e copie só o QT_Radar.exe para dentro da pasta que você já usa, no lugar do antigo. Nunca apague essa pasta nem a Resultados_QT que está nela: o histórico de preços mora ali.
+3. Mudou a pasta do programa? Salve os horários da Agenda de novo. A Agenda antiga continua chamando o arquivo antigo.
+4. Com a janela aberta, as ofertas da Shopee aparecem sozinhas e a lista muda a cada 2 minutos. Na primeira vez, cadastre o acesso em Conexões.
+5. No cartão, Abrir mostra a oferta na Shopee e Copiar leva um texto simples com preço e link. O programa não confere o carrinho: veja preço e frete na Shopee antes de postar.
+6. Para comparar com frete e outra loja, use Buscar ofertas e abra o Painel completo. É outro caminho, com perguntas a responder.
+7. O selo "Queda verificada" exige 7 dias de preços guardados. Nos primeiros dias é normal não aparecer nenhum.
+8. O programa não posta, não envia mensagem e não compra nada.
+9. O Windows pode mostrar um aviso do SmartScreen, porque o programa não tem assinatura digital. Antes de decidir se abre, confirme que o arquivo veio da página do projeto e que o SHA-256 dele é igual ao de SHA256.txt publicado lá.
+10. Na pasta docs estão o modelo de CSV do Mercado Livre e as licenças. Não compartilhe a Resultados_QT nem suas senhas.

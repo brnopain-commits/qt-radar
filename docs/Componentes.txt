@@ -1,0 +1,15 @@
+﻿Componentes de terceiros do QT Radar
+
+Interface: Qt 6.10.3, PySide6 Essentials 6.10.3 e Shiboken 6.10.3, do projeto Qt for Python.
+Copyright (C) The Qt Company Ltd. e colaboradores. Usados sem alteração, sob a GNU LGPL versão 3.
+Os textos das licenças estão em docs/licencas/LGPL-3.0.txt e docs/licencas/GPL-3.0.txt.
+https://pypi.org/project/PySide6-Essentials/6.10.3/
+https://pypi.org/project/shiboken6/6.10.3/
+Código-fonte: https://code.qt.io/cgit/pyside/pyside-setup.git/ e https://download.qt.io/archive/qt/6.10/
+
+Você pode trocar essas bibliotecas por versões modificadas: os fontes do QT Radar, a lista de dependências (tools/build-windows.lock) e o script que recompila o programa (tools/compilar_windows.ps1) ficam na página do projeto.
+
+Python 3.12: Python Software Foundation License. https://docs.python.org/3.12/license.html
+PyInstaller 6.16.0: GPL versão 2, com exceção que permite distribuir o executável gerado. https://pyinstaller.org/en/stable/license.html
+
+Os ícones e a interface são do próprio projeto. Os nomes das plataformas identificam os respectivos serviços.

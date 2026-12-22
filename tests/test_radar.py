@@ -3,7 +3,7 @@ import hashlib
 import io
 import json
 from contextlib import redirect_stdout
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 import sys
@@ -108,10 +108,16 @@ class Shopee(unittest.TestCase):
         api.http = mock.Mock(open=lambda req, timeout: Resposta(fila.pop(0)))
         return api
 
-    def test_acesso_recusado_para(self):
-        api = self.respostas({"errors": [{"message": "Invalid Signature", "extensions": {"code": 10020}}]})
-        with self.assertRaises(qt.Parar):
-            api("{x}")
+    def test_acesso_recusado_interrompe_com_parcial(self):
+        # 10020/10035 param a rodada, mas como Interromper: o que já foi coletado é salvo.
+        for codigo in (10020, 10035):
+            with self.subTest(codigo=codigo):
+                api = self.respostas({"errors": [{"message": "x", "extensions": {"code": codigo}}]})
+                with self.assertRaises(qt.AcessoRecusado) as ctx:
+                    api("{x}")
+                self.assertIsInstance(ctx.exception, qt.Interromper)
+                self.assertNotIsInstance(ctx.exception, qt.Parar)
+                self.assertIn(str(codigo), str(ctx.exception))
 
     def test_limite_espera_e_repete(self):
         api = self.respostas({"errors": [{"message": "rate limit", "extensions": {"code": 10030}}]},
@@ -130,9 +136,12 @@ class Shopee(unittest.TestCase):
              mock.patch.object(qt.Shopee, "__call__", lambda self, q: enviados.append(q) or original(q)):
             nodes = qt.shopee_nodes(api, qt.variantes_busca("air fryer", args), estado)
         self.assertEqual(nodes, [{"itemId": 1}])
-        self.assertEqual(estado["variante"], 1)
+        # A forma com ordenação que deu 10000 não se repete: a seguinte com ordenação é pulada.
+        self.assertTrue(estado["sem_ordem"])
+        self.assertEqual(estado["variante"], 2)
         self.assertIn("commission", enviados[0])
-        self.assertNotIn("commission", enviados[1])
+        self.assertNotIn("sortType", enviados[1])
+        self.assertIn("shopType", enviados[1])
 
     def test_erro_10000_em_tudo_interrompe_com_explicacao(self):
         erro = {"errors": [{"message": "System Error", "extensions": {"code": 10000}}]}
@@ -141,7 +150,7 @@ class Shopee(unittest.TestCase):
         with mock.patch.object(qt.time, "sleep"), redirect_stdout(io.StringIO()), \
              self.assertRaises(qt.Interromper) as ctx:
             qt.coletar_shopee(api, args, qt.Counter(), {}, [])
-        self.assertIn("Não é problema da sua senha", str(ctx.exception))
+        self.assertIn("não confirma", str(ctx.exception))
 
     def test_painel_mostra_teste_da_conexao(self):
         class Falha:
@@ -278,13 +287,13 @@ class Credenciais(unittest.TestCase):
                 json.dumps({"data": {"ok": 1}}).encode()]
         api.http = mock.Mock(open=lambda req, timeout: Resposta(fila.pop(0)))
         with mock.patch.object(qt, "cofre_gravar") as gravar, redirect_stdout(io.StringIO()):
-            with self.assertRaises(qt.Parar):
+            with self.assertRaises(qt.AcessoRecusado):
                 api("{x}")
             gravar.assert_not_called()
             api("{x}")
             gravar.assert_called_once_with("18000000001", "x")
 
-    def test_salva_quando_shopee_aceita_mas_falha_por_dentro(self):
+    def test_nao_salva_credencial_com_erro_interno(self):
         api = qt.Shopee("18000000001", "x")
         api.pausa, api.salvar = 0, True
         corpo = json.dumps({"errors": [{"message": "System Error", "extensions": {"code": 10000}}]}).encode()
@@ -292,7 +301,7 @@ class Credenciais(unittest.TestCase):
         with mock.patch.object(qt, "cofre_gravar") as gravar, mock.patch.object(qt.time, "sleep"), \
              redirect_stdout(io.StringIO()), self.assertRaises(qt.ErroInterno):
             api("{x}")
-        gravar.assert_called_once()
+        gravar.assert_not_called()
 
     def test_menu_enter_busca_com_temas_salvos(self):
         with mock.patch("builtins.input", side_effect=["1", "air fryer, cafeteira"]), \
@@ -309,7 +318,7 @@ class Credenciais(unittest.TestCase):
         api.pausa, api.origem = 0, "salvo"
         corpo = json.dumps({"errors": [{"message": "x", "extensions": {"code": 10020}}]}).encode()
         api.http = mock.Mock(open=lambda req, timeout: Resposta(corpo))
-        with self.assertRaises(qt.Parar) as ctx:
+        with self.assertRaises(qt.AcessoRecusado) as ctx:
             api("{x}")
         self.assertIn("opção 5", str(ctx.exception))
 
@@ -349,7 +358,7 @@ class Integracao(unittest.TestCase):
 
     def test_verificacao_com_erro_nao_derruba(self):
         with mock.patch.object(qt.verificacao, "avaliar", side_effect=RuntimeError("x")):
-            self.assertEqual(qt.verificar({"id": "1"}, {}, date(2026, 12, 20), "x")["nivel"], "provavel")
+            self.assertEqual(qt.verificar({"id": "1"}, {}, date(2026, 12, 20), "x")["nivel"], "suspeita")
 
     def test_demo_tem_selo_e_suspeita_fica_fora_do_csv(self):
         with tempfile.TemporaryDirectory() as d:
@@ -390,3 +399,94 @@ class Integracao(unittest.TestCase):
             qt.relatorio_ganhos(None, args, Path(d))
             qt.relatorio_ganhos(None, args, Path(d))
         self.assertEqual(consulta.call_count, 1)
+
+
+class Motor(unittest.TestCase):
+    """Ranking, snapshot do modo contínuo e códigos de erro. Só respostas simuladas."""
+    AGORA = datetime(2026, 12, 20, 21, 0, tzinfo=qt.FUSO)
+
+    def setUp(self):
+        perfil = tempfile.TemporaryDirectory()
+        self.addCleanup(perfil.cleanup)
+        ambiente = mock.patch.dict(qt.os.environ, {"APPDATA": perfil.name})
+        ambiente.start()
+        self.addCleanup(ambiente.stop)
+
+    def prod(self, nome, nivel="provavel", pontos=50, queda=None, nota=None, vendas=None,
+             comissao=None, preco=10000):
+        return {"nome": nome, "id": nome, "preco": preco,
+                "queda": None if queda is None else Decimal(queda), "desconto": None,
+                "nota": None if nota is None else Decimal(nota), "vendas": vendas,
+                "comissao": None if comissao is None else Decimal(comissao),
+                "confianca": {"nivel": nivel, "pontos": pontos, "motivos": []}, "tema": "x"}
+
+    def test_ranking_queda_verificada_no_topo_depois_confianca_nota_vendas_comissao(self):
+        args = qt.ler_argumentos(["--loja", "shopee"])
+        itens = [
+            self.prod("E", "suspeita", 20, nota="4.9", vendas=9000),
+            self.prod("F", "provavel", 60, nota="4.9", vendas=500, comissao="5"),
+            self.prod("D", "provavel", 60, nota="4.5", vendas=2000, comissao="9"),
+            self.prod("C", "provavel", 60, nota="4.9", vendas=1000, comissao="3"),
+            self.prod("G", "provavel", 60, nota="4.9", vendas=1000, comissao="7"),
+            self.prod("H", "provavel", 70, nota="4.0", vendas=10, comissao="0"),
+            self.prod("B", "verificada", 95, queda="5"),
+            self.prod("A", "verificada", 85, queda="25"),
+            # Dentro do topo (Priorizar), a queda vem antes da pontuação.
+            self.prod("P1", "verificada", 92, queda="12"),
+            self.prod("P2", "verificada", 91, queda="45"),
+        ]
+        ordem = [x["nome"] for x in sorted(itens, key=lambda x: qt.chave_ranking(x, args))]
+        self.assertEqual(ordem, ["P2", "A", "P1", "B", "H", "G", "C", "F", "D", "E"])
+
+    def test_snapshot_ok_novas_e_falha_mantem_a_ultima_lista(self):
+        with tempfile.TemporaryDirectory() as d, redirect_stdout(io.StringIO()):
+            pasta = Path(d)
+            args = qt.ler_argumentos(["--loja", "shopee", "--saida", d])
+            temas = ["fone", "air fryer", "smartwatch"]
+            primeiro = qt.snapshot_shopee(qt.shopee_simular, args, pasta, temas, self.AGORA)
+            self.assertEqual(primeiro["estado"], "ok")
+            self.assertEqual([i["id"] for i in primeiro["itens"]], ["9001", "9002", "9003"])
+            # A primeira leitura de um tema é a base: não há com o que comparar para dizer NOVO.
+            # Até a 2.5 toda a primeira lista saía marcada como nova.
+            self.assertEqual(primeiro["novas"], 0)
+            self.assertNotIn("9004", [i["id"] for i in primeiro["itens"]])
+            self.assertEqual(qt.snapshot_shopee(qt.shopee_simular, args, pasta, temas,
+                                                self.AGORA)["novas"], 0)
+
+            def falha(query):
+                raise qt.ErroInterno("erro interno da Shopee (10000)")
+            depois = qt.snapshot_shopee(falha, args, pasta, temas, self.AGORA)
+            gravado = qt.ler_snapshot(pasta / qt.SNAPSHOT_ARQUIVO)
+        self.assertEqual(depois["estado"], "falhou")
+        self.assertEqual(depois["tentativa"]["erro"]["codigo"], "10000")
+        self.assertTrue(depois["tentativa"]["hora"])
+        self.assertEqual([i["id"] for i in depois["itens"]], ["9001", "9002", "9003"])
+        self.assertEqual(depois["gerado_em"], primeiro["gerado_em"])
+        self.assertEqual(gravado["estado"], "falhou")
+        self.assertEqual(len(gravado["itens"]), 3)
+        self.assertFalse(any(i["nova"] for i in gravado["itens"]))
+
+    def test_snapshot_sem_api_nao_inventa_oferta(self):
+        with tempfile.TemporaryDirectory() as d, redirect_stdout(io.StringIO()):
+            args = qt.ler_argumentos(["--loja", "shopee", "--saida", d])
+
+            def falha(query):
+                raise qt.ErroCampos("consulta recusada (10010): revise os campos")
+            dados = qt.snapshot_shopee(falha, args, Path(d), ["fone"], self.AGORA)
+        self.assertEqual(dados["estado"], "falhou")
+        self.assertEqual(dados["itens"], [])
+        self.assertEqual(dados["tentativa"]["erro"]["codigo"], "10010")
+
+    def test_item_de_dois_temas_vale_pelo_tema_que_o_nome_confirma(self):
+        achado = {"nome": "Fone Bluetooth fictício", "tema": "air fryer", "temas": ["air fryer", "fone"]}
+        self.assertEqual(qt._tema_da_oferta(achado), "fone")
+        sem_par = {"nome": "Fone Bluetooth", "tema": "air fryer", "temas": ["air fryer"]}
+        self.assertEqual(qt._tema_da_oferta(sem_par), "air fryer")
+
+    def test_codigo_de_erro_e_temas_salvos(self):
+        self.assertEqual(qt._codigo("A Shopee recusou o acesso (código 10020)."), "10020")
+        self.assertEqual(qt._codigo("Limite de consultas da Shopee. Tente mais tarde."), "10030")
+        self.assertEqual(qt._codigo("A Shopee recusou o acesso (HTTP 401). Confira."), "HTTP 401")
+        self.assertEqual(qt._codigo("Sem conexão estável."), "conexão")
+        self.assertEqual(qt.temas_shopee_salvos({"temas_shopee": ["air fryer", "", " "]}), ["air fryer"])
+        self.assertEqual(qt.temas_shopee_salvos({}), list(qt.SHOPEE_TEMAS))

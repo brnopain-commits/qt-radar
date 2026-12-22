@@ -19,12 +19,14 @@ Contrato de `dados` (montado em qt_radar.dados_painel):
   atualizado (opcional): texto livre, ex. "Atualizado às 13:05 · próxima às 19:00".
 
 Preferências guardadas no navegador (localStorage, sempre dentro de try/catch):
-  qtradar.postados  {id: data ISO}     qtradar.modelo  texto     qtradar.cupom  texto
+  qtradar.postados  {id: data ISO}   qtradar.modelo24  texto    qtradar.revisoes24  sessão por item
   qtradar.prefs     {ocultar, reais, ordem}
   qtradar.sessao    (sessionStorage) filtros e seleção, para a recarga automática não perder nada.
 """
 from html import escape
 import json
+
+import revisao_web
 
 AVISO = "Link de afiliado. Preço sujeito a alteração."
 
@@ -36,147 +38,327 @@ def json_html(dados):
 
 
 PAINEL_CSS = """
-:root{--cor:#ee4d2d;--cor2:#ff7337;--tinta:#1d2433;--suave:#667085;--fundo:#f5f6fa;--linha:#e7e9f0;
---verde:#0f9d58;--azul:#3559e0;--ambar:#b7791f;--vermelho:#c0392b;--sombra:0 2px 10px #1d243314;color-scheme:light}
-*{box-sizing:border-box}[hidden]{display:none!important}
-body{margin:0;font:15px/1.45 "Segoe UI",system-ui,sans-serif;color:var(--tinta);background:var(--fundo)}
-button,input,select,textarea{font:inherit;color:inherit}
-:focus-visible{outline:2px solid var(--azul);outline-offset:2px}
-header{background:linear-gradient(120deg,var(--cor),var(--cor2));color:#fff;padding:22px 28px 70px}
-.topo{max-width:1240px;margin:auto;display:flex;justify-content:space-between;gap:12px 16px;flex-wrap:wrap;align-items:flex-end}
-.marca{font-weight:700;letter-spacing:.04em;opacity:.9;font-size:13px}h1{margin:4px 0 0;font-size:26px;line-height:1.2}
-.lado{display:flex;align-items:center;gap:10px 14px;flex-wrap:wrap}
-.quando{opacity:.92;font-size:14px}
-.btn-claro{border:1px solid #ffffff8c;background:#ffffff26;color:#fff;border-radius:10px;padding:8px 14px;font-weight:600;cursor:pointer}
-.btn-claro:hover{background:#ffffff40}
-main{max-width:1240px;margin:-52px auto 40px;padding:0 20px}
-.numeros{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
-.num{background:#fff;border-radius:14px;padding:14px 16px;box-shadow:var(--sombra)}
-.num b{display:block;font-size:24px}.num span{color:var(--suave);font-size:13px}
-.num.hoje b{color:var(--verde)}
-.ganhos{background:#fff;border-radius:16px;box-shadow:var(--sombra);padding:16px 18px;margin-top:16px;
-display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);gap:10px 28px}
-.g-cab{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}.g-cab h2{margin:0;font-size:17px}
-.g-periodo{color:var(--suave);font-size:13px}
-.g-nums{display:flex;gap:26px;flex-wrap:wrap;margin-top:10px}.g-nums b{display:block;font-size:22px}
-.g-nums span{color:var(--suave);font-size:13px}.g-total b{color:var(--verde)}
-.g-rot{color:var(--suave);font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.04em}
-.g-top{list-style:none;margin:4px 0 0;padding:0;font-size:14px}
-.g-top li{display:flex;gap:10px;align-items:baseline;padding:6px 0;border-bottom:1px solid var(--linha)}
-.g-top li:last-child{border:0}.g-n{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.g-top small{color:var(--suave);white-space:nowrap}.g-top b{white-space:nowrap}
-.ganhos>*{min-width:0}.g-aviso{grid-column:1/-1;margin:0;color:var(--ambar);font-size:13px}
-.barra{position:sticky;top:0;z-index:5;background:var(--fundo);padding:14px 0 8px;display:flex;flex-direction:column;gap:8px}
-.chips{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-.rot{font-size:12px;color:var(--suave);font-weight:600;text-transform:uppercase;letter-spacing:.04em;margin-right:2px}
-.chip{border:1px solid var(--linha);background:#fff;border-radius:99px;padding:6px 13px;cursor:pointer;color:var(--tinta);white-space:nowrap}
-.chip:hover{border-color:#c9ced9}.chip.ativo{background:var(--tinta);color:#fff;border-color:var(--tinta)}
+/* QT Radar · cores de interface e cores da plataforma */
+:root{
+  color-scheme:light;
+  --cor:#ad3914;--cor2:#ff8655;
+  --tinta:#13353c;--suave:#4d6269;--fundo:#eff4f4;--linha:#d9e4e5;--borda:#839b9e;
+  --petroleo:#0d414b;--verde:#07664e;--menta:#def6ec;--azul:#2159a6;--ambar:#88520a;--vermelho:#9f3026;
+  --sombra:0 2px 5px #0d363b08,0 6px 18px #0d363b04;
+  --largura:1344px;--lateral:clamp(16px,3.2vw,48px);
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;font:15px/1.5 "Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums;
+  color:var(--tinta);background:var(--fundo);overflow-wrap:anywhere}
+button,input,select,textarea{font:inherit;color:inherit;accent-color:var(--verde);max-width:100%}
+button,select,summary{cursor:pointer}
+button,a,input,select,textarea{touch-action:manipulation}
+button,a,summary{transition:background-color .14s,border-color .14s,color .14s}
+:focus-visible{outline:3px solid #185cb9;outline-offset:3px}
+header :focus-visible,.toast :focus-visible{outline-color:#95f0df}
+::selection{background:#a9e8d9;color:#10373e}
+
+/* Cabeçalho e indicadores */
+header{
+  background:repeating-radial-gradient(circle at 76% 240%,transparent 0 72px,#b9efe913 73px 74px),
+    linear-gradient(106deg,#082e38,#0c4850);
+  color:#fff;padding:27px var(--lateral) 68px;
+}
+.topo,.numeros,.ganhos,.barra,.grade,.ferramentas,.chips,.m-grade,.m-grade>*,.g-nums>*,.ganhos>*{min-width:0}
+.topo{max-width:var(--largura);margin:auto;display:flex;justify-content:space-between;gap:14px;flex-wrap:wrap;align-items:center}
+.marca{display:flex;align-items:center;gap:10px;font-weight:700;letter-spacing:.1em;color:#c5f3e7;font-size:12px}
+.marca::before{content:"";flex:none;width:22px;height:22px;border-radius:50%;border:1px solid #93ecdb;
+  background:radial-gradient(circle,#fff 0 2px,transparent 2.5px 5px,#93ecdb 5px 6px,transparent 6.5px),
+    conic-gradient(from 17deg,#5de4ba0a 0deg,#5de4baad 46deg,transparent 47deg)}
+.marca::after{content:"";width:8px;height:8px;border-radius:50%;background:var(--cor2);flex:none}
+h1{margin:6px 0 0;font-size:clamp(25px,2.35vw,34px);line-height:1.18;letter-spacing:-.025em}
+.lado{display:flex;align-items:center;gap:12px 20px;flex-wrap:wrap}
+.quando{font-size:14px;color:#dbefef}
+.btn-claro{border:1px solid #8ab4b7;background:#ffffff0b;color:#fff;border-radius:9px;
+  padding:9px 15px;min-height:42px;font-weight:600}
+.btn-claro:hover{background:#ffffff20}
+main{max-width:calc(var(--largura) + 2 * var(--lateral));margin:-42px auto 40px;padding:0 var(--lateral)}
+.numeros,.ganhos,.card,.aviso,.vazio{background:#fff;border-radius:15px;border:1px solid var(--linha);box-shadow:var(--sombra)}
+.numeros{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));padding:17px 0;row-gap:18px}
+.num{min-width:0;padding:0 clamp(12px,1.5vw,24px);border-inline-start:1px solid var(--linha)}
+.num:first-child{border:0}
+.num b{display:block;font-size:clamp(21px,1.95vw,28px);line-height:1.16;letter-spacing:-.025em}
+.num span{display:block;color:var(--suave);font-size:13px;line-height:1.32;margin-top:5px}
+.num.hoje b,.num:nth-child(2) b{color:var(--verde)}
+#n-suspeitas{color:var(--ambar)}
+.ganhos{padding:17px 20px;margin-top:14px;display:grid;
+  grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:12px 24px}
+.g-cab{display:flex;gap:6px 12px;align-items:baseline;flex-wrap:wrap}
+.g-cab h2{margin:0;font-size:17px}
+.g-periodo,.g-nums span{color:var(--suave);font-size:13px}
+.g-nums{display:flex;gap:10px 28px;flex-wrap:wrap;margin-top:12px}
+.g-nums b{display:block;font-size:22px;line-height:1.25}
+.g-total b{color:var(--verde)}
+.g-lista{border-inline-start:1px solid var(--linha);padding-inline-start:24px}
+.g-rot,.rot{font-size:12px;color:var(--suave);font-weight:700;text-transform:uppercase;letter-spacing:.06em}
+.g-top{list-style:none;margin:4px 0 0;padding:0;font-size:14px;max-height:140px;overflow:auto;scrollbar-width:thin}
+.g-top li{display:flex;gap:10px;align-items:baseline;padding:5px 0;border-bottom:1px solid var(--linha)}
+.g-top li:last-child{border:0}
+.g-n{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.g-top small{color:var(--suave);white-space:nowrap}
+.g-top b{white-space:nowrap}
+.g-aviso{grid-column:1/-1;margin:0;color:var(--ambar);font-size:13px}
+
+/* Filtros e comandos */
+.barra{padding:16px 0 10px;display:flex;flex-direction:column;gap:7px;background:var(--fundo)}
+.chips{display:flex;gap:7px;flex-wrap:wrap;align-items:center}
+.rot{margin-right:3px}
+.chip{border:1px solid #c4d5d5;background:#fff;border-radius:99px;padding:7px 14px;font-size:14px;
+  font-weight:600;white-space:normal;line-height:1.28;min-height:36px}
+.chip:hover{border-color:var(--petroleo);background:#f6fafa}
+.chip.ativo{background:var(--petroleo);color:#fff;border-color:var(--petroleo)}
 .chip.nova-chip.ativo{background:var(--azul);border-color:var(--azul)}
-.ferramentas{display:flex;gap:10px 14px;flex-wrap:wrap;align-items:center}
-.ferramentas input[type=search],.ferramentas select{border:1px solid var(--linha);border-radius:10px;padding:8px 12px;background:#fff}
-#busca{flex:1;min-width:200px}
-.alternar{display:inline-flex;gap:8px;align-items:center;font-size:14px;cursor:pointer;user-select:none;white-space:nowrap}
-.alternar input{appearance:none;-webkit-appearance:none;width:36px;height:20px;border-radius:99px;background:#c9ced9;position:relative;cursor:pointer;margin:0;transition:background .2s;flex:none}
-.alternar input::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;transition:left .2s;box-shadow:0 1px 2px #0003}
-.alternar input:checked{background:var(--verde)}.alternar input:checked::after{left:18px}
-.btn{border:1px solid var(--linha);background:#fff;border-radius:10px;padding:8px 14px;font-weight:600;cursor:pointer;white-space:nowrap}
-.btn:hover{border-color:#c9ced9}.btn.primario{background:var(--cor);border-color:var(--cor);color:#fff}
-.btn.primario:hover{filter:brightness(1.06)}
-.resumo{font-size:13px;color:var(--suave);margin:0 0 12px;min-height:19px}
-.link-btn{border:0;background:none;color:var(--azul);cursor:pointer;padding:0;text-decoration:underline;font-size:inherit}
-.grade{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:16px}
-.card{position:relative;background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 2px 10px #1d243312;display:flex;flex-direction:column;transition:box-shadow .15s,opacity .15s}
-.card.sel{box-shadow:0 0 0 3px var(--cor),0 2px 10px #1d243312}
-.card.postado{opacity:.6}.card.postado:hover,.card.postado:focus-within{opacity:1}
-.card.suspeita{box-shadow:0 0 0 2px #f3c4bf,0 2px 10px #1d243312}
-.foto{position:relative;aspect-ratio:1/1;background:#f0f1f5;display:flex;align-items:center;justify-content:center;font-size:44px;color:#c3c8d4}
-.foto img{width:100%;height:100%;object-fit:cover}
-.selos{position:absolute;top:10px;left:10px;right:64px;display:flex;gap:6px;flex-wrap:wrap;align-items:flex-start}
-.selo{border-radius:99px;padding:4px 10px;font-size:12px;font-weight:700;color:#fff;white-space:nowrap}
-.s-Priorizar{background:var(--verde)}.s-Conferir{background:var(--ambar)}.s-Observar{background:var(--azul)}.s-Sem{background:#8a93a6}
-.s-nova{background:#fff;color:var(--azul);box-shadow:0 1px 4px #1d243326}
-.desc{position:absolute;top:10px;right:10px;background:#fff;color:var(--cor);border-radius:8px;padding:3px 8px;font-weight:700;font-size:13px}
-.marcar{position:absolute;left:10px;bottom:10px;width:32px;height:32px;border-radius:9px;background:#fffffff2;box-shadow:0 1px 4px #1d243333;display:flex;align-items:center;justify-content:center;cursor:pointer}
-.marcar input{width:18px;height:18px;margin:0;accent-color:var(--cor);cursor:pointer}
-.selo-postado{position:absolute;right:10px;bottom:10px;background:var(--verde);color:#fff;border-radius:99px;padding:3px 9px;font-size:12px;font-weight:700}
-.corpo{padding:14px;display:flex;flex-direction:column;gap:6px;flex:1}
-.conf{display:flex;flex-direction:column;align-items:flex-start;gap:3px;font-size:12px;line-height:1.35;min-width:0;max-width:100%}
-.conf b{border-radius:99px;padding:2px 9px;white-space:nowrap;font-weight:700}
+#temas{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;scrollbar-color:#89a4a5 transparent;
+  padding:6px 5px;margin:-3px -5px;scroll-padding-inline:6px}
+#temas>*{flex:none}
+#temas .chip{font-size:13px;padding:5px 12px;min-height:32px}
+.ferramentas{display:flex;gap:10px 16px;flex-wrap:wrap;align-items:center;margin-top:3px}
+.ferramentas input[type=search],.ferramentas select,.campo input,#modelo,
+#conferir24 input:not([type=checkbox]),#conferir24 select{
+  border:1px solid var(--borda);border-radius:9px;padding:9px 12px;background:#fff;min-width:0;min-height:42px
+}
+input::placeholder,textarea::placeholder{color:#60757d;opacity:1}
+#busca{flex:1 1 260px;min-width:0}
+.alternar{display:inline-flex;gap:8px;align-items:center;font-size:14px;font-weight:500;
+  cursor:pointer;user-select:none;min-height:36px}
+.alternar input{appearance:none;width:38px;height:22px;border-radius:99px;background:#687e82;
+  position:relative;cursor:pointer;margin:0;transition:background .15s;flex:none}
+.alternar input::after{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;
+  border-radius:50%;background:#fff;transition:left .15s}
+.alternar input:checked{background:var(--verde)}
+.alternar input:checked::after{left:19px}
+.btn,.acoes a,.acoes button,.acoes24 button,button.revisar24{
+  border-radius:9px;padding:9px 13px;font-size:14px;line-height:1.32;min-height:42px;
+  font-weight:600;border:1px solid #afc2c4;background:#fff;color:var(--tinta);text-decoration:none;
+  display:inline-flex;align-items:center;justify-content:center;text-align:center
+}
+.btn:where(:enabled):hover,.acoes a:hover,.acoes button:where(:enabled):hover,.acoes24 button:where(:enabled):hover{background:#eaf3f3;border-color:var(--petroleo)}
+.btn.primario,.acoes .copiar,.acoes24 button[type=submit]{background:var(--verde);border-color:var(--verde);color:#fff}
+.btn.primario:enabled:hover,.acoes .copiar:enabled:hover,.acoes24 button[type=submit]:enabled:hover{background:#05513e;border-color:#05513e}
+button:disabled,.btn:disabled,.acoes button:disabled,.acoes24 button:disabled{
+  background:#edf1f2;color:#586c72;border-color:#d5e1e2;cursor:not-allowed
+}
+.resumo{font-size:14px;color:var(--suave);margin:1px 0 14px;min-height:21px}
+.link-btn{border:0;background:none;color:var(--azul);padding:0;text-decoration:underline;text-underline-offset:3px}
+@media (min-width:1060px) and (min-height:800px){
+  html{scroll-padding-top:228px}
+  .barra{position:sticky;top:0;z-index:5}
+}
+
+/* Cartões */
+.grade{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,282px),1fr));gap:17px}
+.card{position:relative;min-width:0;overflow:hidden;display:flex;flex-direction:column;transition:box-shadow .15s,border-color .15s}
+.card:hover,.card:focus-within{border-color:#a9bebe;box-shadow:0 5px 15px #12393d12}
+.card.suspeita{border-color:#da918c}
+.card.sel{border-color:var(--verde);box-shadow:0 0 0 2px var(--verde)}
+.card.postado .foto img{opacity:.65;filter:saturate(.45)}
+.foto{isolation:isolate;position:relative;height:clamp(172px,14vw,202px);
+  background:linear-gradient(135deg,#f8fafb,#ecf3f4);border-bottom:1px solid #e4ebeb;
+  display:flex;align-items:center;justify-content:center;font-size:46px}
+.foto img{display:block;width:100%;height:100%;object-fit:contain;background:white}
+.selos{position:absolute;top:11px;left:11px;right:66px;display:flex;gap:6px;flex-wrap:wrap;align-items:flex-start}
+.selo,.desc,.selo-postado{border-radius:7px;padding:4px 9px;font-size:12px;line-height:1.4;
+  font-weight:700;color:#fff;box-shadow:0 1px 4px #173a4021;max-width:100%}
+.s-Priorizar{background:var(--verde)}
+.s-Conferir{background:var(--ambar)}
+.s-Observar{background:var(--azul)}
+.s-Sem{background:#4d646d}
+.s-nova{background:#fff;color:var(--azul)}
+.desc{position:absolute;top:11px;right:11px;background:#fff;color:var(--cor);font-size:13px}
+.marcar{position:absolute;left:11px;bottom:11px;width:36px;height:36px;border-radius:9px;
+  background:#fff;border:1px solid var(--linha);box-shadow:0 1px 4px #173a4026;
+  display:flex;align-items:center;justify-content:center;cursor:pointer}
+.marcar input{width:19px;height:19px;margin:0;cursor:pointer}
+.selo-postado{position:absolute;right:11px;bottom:11px;background:var(--petroleo);max-width:calc(100% - 72px)}
+.corpo{padding:16px;display:flex;flex-direction:column;gap:7px;flex:1;min-width:0}
+.conf{display:flex;flex-direction:column;align-items:flex-start;gap:6px;font-size:13px;line-height:1.4;min-width:0;max-width:100%}
+.conf b{border-radius:6px;padding:3px 8px;font-weight:700;max-width:100%}
 .conf ul{list-style:none;margin:0;padding:0;max-width:100%}
-.conf li{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--suave)}.conf li::before{content:"· "}
-.c-verificada b{background:#e6f6ee;color:var(--verde)}.c-provavel b{background:#f2f4f8;color:var(--suave)}
-.c-suspeita b{background:#fdecea;color:var(--vermelho)}
+.conf li{color:var(--suave);white-space:normal;overflow-wrap:anywhere}
+.conf li+li{margin-top:2px}
+.c-verificada b,.tag.queda{background:var(--menta);color:var(--verde)}
+.c-provavel b{background:#edf2f5;color:#385564}
+.c-suspeita b{background:#fceae8;color:var(--vermelho)}
 .c-suspeita li{color:var(--vermelho)}
-.nome{font-weight:600;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;min-height:42px}
-.loja{color:var(--suave);font-size:13px}.preco{font-size:22px;font-weight:700;display:flex;flex-wrap:wrap;align-items:baseline;column-gap:6px}
-.preco small{font-size:13px;color:var(--suave);font-weight:400;white-space:nowrap}
-.linha{display:flex;gap:6px 8px;flex-wrap:wrap;font-size:13px;color:var(--suave)}
-.tag{background:#f2f4f8;border-radius:7px;padding:2px 8px}.tag.queda{background:#e6f6ee;color:var(--verde);font-weight:600}
-.tag.ganho{background:#fff1ec;color:var(--cor);font-weight:600}.tag.menor{background:#e8edff;color:var(--azul);font-weight:600}
-.grafico{margin-top:4px}.spark{display:block;width:100%;height:auto;overflow:visible}
-.spark .linha-preco{fill:none;stroke:#8a93a6;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
-.spark .mediana{stroke:#a9b1c2;stroke-width:1.2;stroke-dasharray:3 3}
+.nome{font-weight:650;font-size:17px;line-height:1.32;letter-spacing:-.01em}
+.loja{color:var(--suave);font-size:13px;margin-top:-3px}
+.preco{font-size:26px;line-height:1.24;letter-spacing:-.02em;font-weight:700;display:flex;flex-wrap:wrap;
+  align-items:baseline;column-gap:7px;color:var(--petroleo)}
+.preco small{font-size:13px;color:var(--suave);font-weight:500;letter-spacing:normal}
+.linha{display:flex;gap:5px;flex-wrap:wrap;font-size:13px;color:var(--suave)}
+.linha:empty{display:none}
+.tag{background:#edf3f4;border-radius:6px;padding:3px 7px;max-width:100%}
+.tag.queda{background:var(--menta);font-weight:650}
+.tag.ganho{background:#eef3ff;color:#344b89;font-weight:600}
+.tag.menor{background:#e3f2f3;color:var(--petroleo);font-weight:600}
+.grafico{margin-top:4px}
+.spark{display:block;width:100%;height:auto;overflow:visible}
+.spark .linha-preco{fill:none;stroke:#166267;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.spark .mediana{stroke:#758a8d;stroke-width:1.2;stroke-dasharray:3 3}
 .spark .atual{fill:var(--cor);stroke:#fff;stroke-width:2}
-.spark .pt rect{fill:transparent}.spark .pt circle{fill:var(--tinta);opacity:0}.spark .pt:hover circle{opacity:1}
-.leg{font-size:12px;color:var(--suave);margin-top:2px;display:flex;flex-wrap:wrap;gap:0 4px}.leg span{white-space:nowrap}
-.tracejado{display:inline-block;width:14px;border-top:1.5px dashed #a9b1c2;vertical-align:middle;margin:0 4px 2px 0}
-.acoes{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:auto;padding-top:10px}
-.acoes a,.acoes button{border-radius:10px;padding:9px 8px;font-weight:600;cursor:pointer;text-decoration:none;border:1px solid var(--linha);background:#fff;color:var(--tinta);display:flex;align-items:center;justify-content:center;text-align:center}
-.acoes .copiar{grid-column:1/-1;border:0;background:var(--cor);color:#fff}
-.acoes button:disabled{background:#eef0f4;color:#9aa1b0;border-color:#eef0f4;cursor:default}
-.acoes .postei.on{border-color:#bfe6cf;color:var(--verde);background:#e6f6ee}
-.aviso{background:#fff;border-left:5px solid var(--ambar);border-radius:12px;padding:16px 18px;margin:16px 0;box-shadow:0 2px 10px #1d243310}
-.aviso h2{margin:0 0 6px;font-size:17px}.aviso ul{margin:8px 0 0;padding-left:20px}
-.ok{color:var(--verde);font-weight:600}.erro{color:var(--vermelho);font-weight:600}
-.vazio{grid-column:1/-1;text-align:center;color:var(--suave);padding:40px;display:flex;flex-direction:column;gap:12px;align-items:center}
-details{margin-top:24px;color:var(--suave);font-size:13px}footer{color:var(--suave);font-size:13px;margin-top:22px}
-.selbar{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);background:#fff;border-radius:14px;box-shadow:0 8px 30px #1d243338;padding:10px 12px;display:flex;gap:8px;align-items:center;z-index:20;max-width:calc(100vw - 20px);flex-wrap:wrap;justify-content:center}
+.spark .pt rect{fill:transparent}
+.spark .pt circle{fill:var(--tinta);opacity:0}
+.spark .pt:hover circle{opacity:1}
+.leg{font-size:12px;color:var(--suave);margin-top:2px;display:flex;flex-wrap:wrap;gap:0 5px}
+.tracejado{display:inline-block;width:14px;border-top:1.5px dashed #758a8d;vertical-align:middle;margin:0 4px 2px 0}
+.acoes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:auto;padding-top:7px}
+.acoes a,.acoes button{padding-inline:7px}
+.acoes .copiar,.acoes .revisar24,.acoes .status24{grid-column:1/-1}
+.acoes .revisar24,button.revisar24{border-color:var(--petroleo);color:var(--petroleo);background:#e7f2f2}
+.acoes .revisar24:enabled:hover,button.revisar24:enabled:hover{background:#d7eceb}
+.acoes .postei.on{border-color:#8ccbb4;color:var(--verde);background:var(--menta)}
+
+/* Revisão por oferta */
+.status24,#aval24{font-size:13px;line-height:1.42;font-weight:600;overflow-wrap:anywhere;
+  margin:5px 0 0;padding:9px 11px;border-radius:7px;border-inline-start:3px solid #829ba1;background:#f0f4f5;color:#385665}
+.status24.liberada,#aval24.liberada{background:var(--menta);color:var(--verde);border-color:#159671}
+.status24.bloqueada,#aval24.bloqueada{background:#fff0ee;color:var(--vermelho);border-color:#c44a3f}
+.status24.pendente,#aval24.pendente{background:#fff6e3;color:#72460c;border-color:#bb7c1d}
+dialog#revisao24{width:min(710px,calc(100vw - 24px))}
+#conferir24{padding:22px;display:grid;gap:14px;grid-template-columns:minmax(0,1fr)}
+#conferir24 h2,#conferir24 p{margin:0}
+#conferir24 h2{font-size:20px;line-height:1.25}
+.grade24,.checks24{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 15px}
+.grade24 label{display:flex;flex-direction:column;min-width:0;justify-content:flex-end;gap:5px;font-size:14px;font-weight:600}
+.grade24 input,.grade24 select{width:100%;font-size:16px;font-weight:400}
+.grade24 label:has(input[type=url]),.grade24 label:only-child{grid-column:1/-1}
+.checks24{gap:8px 14px}
+.checks24 label{display:flex;align-items:center;gap:9px;cursor:pointer;min-height:40px;font-size:14px;line-height:1.4}
+.checks24 input[type=checkbox]{width:19px;height:19px;cursor:pointer;margin:0;flex:none}
+#aval24{font-size:14px}
+#aval24:empty{display:none}
+.acoes24,.m-acoes{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;align-items:center}
+.acoes24{padding-top:12px;border-top:1px solid var(--linha)}
+.acoes24 button:disabled,.acoes button.revisar24:disabled,.btn.primario:disabled{background:#edf1f2;color:#586c72;border-color:#d5e1e2}
+
+/* Avisos e seleção */
+.aviso{border-left:4px solid var(--ambar);padding:16px 18px;margin:16px 0}
+.aviso h2{margin:0 0 6px;font-size:17px}
+.aviso ul{margin:8px 0 0;padding-left:20px}
+.ok{color:var(--verde);font-weight:600}
+.erro{color:var(--vermelho);font-weight:600}
+.vazio{grid-column:1/-1;text-align:center;color:var(--suave);padding:38px 18px;display:flex;
+  flex-direction:column;gap:12px;align-items:center;border-style:dashed}
+details,footer{margin-top:22px;color:var(--suave);font-size:13px;line-height:1.65}
+footer{border-top:1px solid #ccdcde;padding-top:16px}
+.selbar,.toast{position:fixed;box-shadow:0 8px 32px #072d3640;bottom:calc(16px + env(safe-area-inset-bottom));
+  left:50%;border-radius:14px;display:flex;align-items:center;max-width:calc(100vw - 24px);width:max-content}
+.selbar{transform:translateX(-50%);background:#fff;border:1px solid #bdd0d1;padding:10px 12px;
+  gap:8px;z-index:20;flex-wrap:wrap;justify-content:center}
 .selbar b{margin:0 4px}
-body.com-sel main{padding-bottom:90px}
-.toast{position:fixed;bottom:22px;left:50%;transform:translate(-50%,10px);background:var(--tinta);color:#fff;padding:10px 18px;border-radius:14px;width:max-content;opacity:0;transition:opacity .2s,transform .2s;pointer-events:none;display:flex;gap:12px;align-items:center;z-index:40;max-width:calc(100vw - 20px);box-shadow:0 6px 24px #1d243340}
-.toast.on{opacity:1;transform:translate(-50%,0);pointer-events:auto}
-.toast button{border:0;background:#ffffff2e;color:#fff;border-radius:10px;padding:6px 12px;font-weight:700;cursor:pointer;white-space:nowrap;margin-right:-8px}
-dialog{border:0;border-radius:18px;padding:0;overflow:auto;width:min(900px,calc(100vw - 20px));max-height:calc(100vh - 20px);box-shadow:0 20px 60px #1d243359;color:var(--tinta)}
-dialog::backdrop{background:#1d243380}
+body.com-sel main{padding-bottom:100px}
+body.com-sel :focus-visible{scroll-margin-bottom:115px}
+.toast{transform:translate(-50%,10px);background:var(--tinta);color:#fff;padding:12px 18px;opacity:0;
+  visibility:hidden;transition:opacity .15s,transform .15s;pointer-events:none;gap:12px;z-index:40}
+.toast.on{opacity:1;visibility:visible;transform:translate(-50%,0);pointer-events:auto}
+.toast button{border:1px solid #91afb3;background:#ffffff14;color:#fff;border-radius:9px;padding:7px 11px;
+  font-weight:600;flex:none}
+
+/* Editor da mensagem */
+dialog{border:0;border-radius:18px;padding:0;overflow:auto;overscroll-behavior:contain;width:min(900px,calc(100vw - 24px));
+  max-height:calc(100vh - 24px);max-height:calc(100dvh - 24px);box-shadow:0 20px 60px #0a303957;color:var(--tinta)}
+dialog::backdrop{background:#08242e99}
 .m-caixa{display:flex;flex-direction:column;gap:14px;padding:20px 22px}
-.m-cab{display:flex;justify-content:space-between;align-items:center;gap:12px}.m-cab h2{margin:0;font-size:19px}
-.fechar{border:0;background:#f2f4f8;border-radius:50%;width:34px;height:34px;font-size:20px;line-height:1;cursor:pointer;flex:none}
+.m-cab{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.m-cab h2{margin:0;font-size:19px}
+.fechar{border:0;background:#edf3f4;border-radius:50%;width:38px;height:38px;font-size:22px;line-height:1;flex:none}
 .m-grade{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:18px}
 .m-editor{display:flex;flex-direction:column;gap:10px}
-.m-ajuda,.m-fixo{margin:0;color:var(--suave);font-size:13px}.m-fixo b{color:var(--tinta);font-weight:600}
+.m-ajuda,.m-fixo{margin:0;color:var(--suave);font-size:13px}
+.m-fixo b{color:var(--tinta);font-weight:600}
 .marcadores{display:flex;gap:6px;flex-wrap:wrap}
-.marcadores button{border:1px dashed #b9c0cf;background:#f8f9fc;border-radius:7px;padding:3px 8px;font:13px ui-monospace,Consolas,monospace;cursor:pointer}
-.marcadores button:hover{border-color:var(--cor);color:var(--cor)}
-#modelo{width:100%;min-height:190px;border:1px solid var(--linha);border-radius:12px;padding:12px;font:14px/1.5 ui-monospace,Consolas,monospace;resize:vertical}
-.campo{display:flex;flex-direction:column;gap:5px;font-size:13px;font-weight:600}
-.campo input{border:1px solid var(--linha);border-radius:10px;padding:8px 12px;font-weight:400}
-.m-previa{display:flex;flex-direction:column;gap:8px;background:#efeae2;border-radius:14px;padding:14px}
-.m-rot{font-size:12px;color:#54656f;font-weight:600}
+.marcadores button{border:1px dashed #90a9ad;background:#f4f8fa;border-radius:7px;min-height:32px;
+  padding:4px 8px;font:13px ui-monospace,Consolas,monospace}
+.marcadores button:hover{border-color:var(--verde);color:var(--verde)}
+#modelo{width:100%;min-height:190px;padding:12px;font:14px/1.5 ui-monospace,Consolas,monospace;resize:vertical}
+.campo{display:flex;flex-direction:column;gap:5px;font-size:14px;font-weight:600}
+.campo input{font-weight:400}
+.m-previa{display:flex;flex-direction:column;gap:8px;background:#f1eee7;border-radius:12px;padding:14px}
+.m-rot{font-size:13px;color:#425860;font-weight:600}
 .bolha{background:#d9fdd3;border-radius:10px 0 10px 10px;padding:10px 12px;box-shadow:0 1px 1px #0000001a;align-self:flex-end;max-width:100%}
-.bolha pre{margin:0;white-space:pre-wrap;word-break:break-word;font:14px/1.45 "Segoe UI",system-ui,sans-serif;color:#111b21}
-.m-acoes{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}.m-acoes .esq{margin-right:auto}
-@media (max-width:760px){.m-grade{grid-template-columns:minmax(0,1fr)}.ganhos{grid-template-columns:minmax(0,1fr)}}
-@media (max-width:640px){
-header{padding:16px 14px 62px}h1{font-size:21px}main{padding:0 12px;margin-top:-48px}
-.numeros{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.num{padding:10px 12px}.num b{font-size:19px}.num span{font-size:12px}
-.num:last-child:nth-child(odd){grid-column:1/-1}
-.barra{position:static;padding-top:12px}
-.chips{flex-wrap:nowrap;overflow-x:auto;margin:0 -12px;padding:2px 12px;scrollbar-width:none}.chips::-webkit-scrollbar{display:none}
-.chip{flex:none}#busca{min-width:0;flex:1 1 100%}.ferramentas select{flex:1}
-.ferramentas .btn{flex:1 1 100%}
-.grade{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
-.corpo{padding:10px;gap:5px}.nome{font-size:14px;min-height:40px}.preco{font-size:19px}
-.selos{top:7px;left:7px;right:7px}.desc{top:auto;bottom:8px;right:8px}.selo{font-size:11px;padding:3px 8px}
-.selo-postado{top:auto;bottom:44px;right:8px;font-size:11px}
-.marcar{left:7px;bottom:7px}.linha{font-size:12px}.tag{padding:1px 6px}
-.acoes{gap:6px}.acoes a,.acoes button{padding:8px 4px;font-size:14px}
-.m-caixa{padding:16px 16px 0}.m-acoes{position:sticky;bottom:0;background:#fff;padding:10px 0 14px;margin-top:-4px}
-.m-acoes .btn{padding:8px 12px}.m-acoes .esq{border:0;padding:8px 0;color:var(--suave);text-decoration:underline;font-weight:400}
-.selbar{left:8px;right:8px;bottom:8px;transform:none;max-width:none;display:grid;grid-template-columns:1fr 1fr;gap:8px}
-.selbar b{align-self:center}.selbar #limpar-sel{grid-column:2;grid-row:1;justify-self:end}
-.selbar .btn{padding:9px 8px}#m-cancelar{display:none}.toast{width:auto;left:10px;right:10px;transform:translateY(10px)}.toast.on{transform:none}
-.toast span{flex:1}}
-@media (max-width:340px){.grade{grid-template-columns:1fr}}
+.bolha pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.45 "Segoe UI",system-ui,sans-serif;color:#111b21}
+.m-acoes .esq{margin-right:auto}
+
+/* Telas menores e preferências de acessibilidade */
+@media (max-width:1040px){
+  .numeros{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .num:nth-child(3n+1){border:0}
+}
+@media (max-width:760px){
+  .m-grade,.ganhos{grid-template-columns:minmax(0,1fr)}
+  .g-lista{border:0;border-top:1px solid var(--linha);padding:10px 0 0}
+  .lado{justify-content:space-between;width:100%;gap:8px 12px}
+  .ferramentas{gap:6px 12px}
+  .ferramentas select,#busca{font-size:16px}
+  #busca{flex:1 1 100%}
+  .ferramentas select{flex:1}
+  .ferramentas .btn{flex:1 1 100%}
+  .chips{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;padding:6px 5px;margin:-3px -5px}
+  .chips>*{flex:none}
+  .chip,#temas .chip{min-height:40px}
+  .selbar{left:10px;right:10px;bottom:calc(8px + env(safe-area-inset-bottom));transform:none;
+    width:auto;max-width:none;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+  .selbar #limpar-sel{grid-column:2;grid-row:1;justify-self:end}
+  .selbar .btn{padding:8px}
+  body.com-sel main{padding-bottom:165px}
+  body.com-sel :focus-visible{scroll-margin-bottom:155px}
+  body.com-sel .toast{bottom:calc(144px + env(safe-area-inset-bottom))}
+  .toast{flex-wrap:wrap;gap:8px;font-size:14px}
+  .toast button{flex:1 1 auto}
+  .m-caixa,#conferir24{padding:16px}
+  #modelo,.campo input{font-size:16px}
+  .m-acoes .btn,.acoes24 button{padding:9px}
+  .m-acoes .esq{border:0;padding:8px 0;color:var(--suave);text-decoration:underline}
+}
+@media (max-width:619px){
+  .grade{grid-template-columns:minmax(0,1fr)}
+  .grade24,.checks24{grid-template-columns:minmax(0,1fr);gap:10px}
+  .checks24{gap:4px}
+  .acoes24 button{flex:1 1 44%}
+  .foto{height:182px}
+  .marcar{width:42px;height:42px}
+  .acoes button,.acoes a,.btn,.alternar{min-height:44px}
+}
+@media (max-width:540px){
+  :root{--lateral:12px}
+  header{padding-top:18px;padding-bottom:56px}
+  .marca{font-size:11px;letter-spacing:.065em}
+  .quando{font-size:13px;flex:1 1 140px}
+  .numeros{grid-template-columns:repeat(2,minmax(0,1fr));padding:12px 0;row-gap:14px}
+  .num:nth-child(n){border:0}
+  .num:nth-child(even){border-inline-start:1px solid var(--linha)}
+  .num:last-child:nth-child(odd){grid-column:1/-1}
+  .num b{font-size:20px}
+  .num span{font-size:12px}
+  .ganhos{padding:14px}
+  .g-nums{gap:10px 18px}
+  .g-nums b{font-size:20px}
+  .g-top li{gap:6px}
+  .ferramentas select{flex:1 1 100%}
+  .alternar{font-size:14px;flex:1 1 100%}
+  .alternar input{order:2;margin-left:auto}
+  .leg{font-size:13px}
+  .selbar{padding:8px}
+  .m-acoes{justify-content:stretch}
+  #m-cancelar,.m-acoes .btn{flex:1 1 42%;min-height:44px}
+  .m-acoes .esq{flex-basis:100%}
+}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{transition:none!important}
+}
+@media (forced-colors:active){
+  .alternar input{appearance:auto;width:20px;height:20px}
+  .alternar input::after{display:none}
+  .chip.ativo,.card.sel,.postei.on{outline:2px solid Highlight}
+  .spark .linha-preco,.spark .mediana{stroke:CanvasText}
+  .spark .atual{fill:Highlight}
+}
 """
 
 PAINEL_JS = r"""
@@ -190,12 +372,12 @@ const DIA = 864e5, JANELA = 7 * DIA, GUARDA = 30 * DIA;
 const MARCADORES = {
   nome: 'Nome do produto', preco: 'Preço atual', preco_antes: 'Preço de costume (mediana); só aparece quando o preço caiu',
   queda: 'Quanto caiu em relação ao preço de costume', desconto: 'Desconto anunciado pela loja', nota: 'Nota do produto',
-  vendas: 'Quantidade vendida', loja: 'Nome da loja', link: 'Seu link de afiliado', cupom: 'O cupom digitado abaixo'
+  vendas: 'Quantidade vendida', loja: 'Nome da loja', link: 'Seu link de afiliado', cupom: 'Cupom conferido para este produto'
 };
 const RE = /\{(nome|preco_antes|preco|queda|desconto|nota|vendas|loja|link|cupom)\}/g;
 const MODELO_PADRAO = ['🔥 {nome}', '💰 {preco} · costuma sair {preco_antes}', '⭐ {nota} · {vendas} vendidos',
   '🎟️ Cupom: {cupom}', '🛒 {link}', '', AVISO].join('\n');
-const NIVEIS = { verificada: 'Oferta verificada', provavel: 'Provável', suspeita: 'Suspeita' };
+const NIVEIS = { verificada: 'Queda verificada', provavel: 'Para conferir', suspeita: 'Em quarentena' };
 
 // ---------- armazenamento: tudo em try/catch (file:// ou modo restrito podem recusar)
 const guardar = {
@@ -231,11 +413,11 @@ let filtro = 'Todos', tema = '', busca = '', soNovas = false;
 let ordem = ORD[prefs.ordem] ? prefs.ordem : 'padrao';
 let ocultar = prefs.ocultar !== false, soReais = prefs.reais !== false;
 const sel = new Set();
-let modelo = normalizarModelo(guardar.ler('qtradar.modelo', MODELO_PADRAO));
-let cupom = String(guardar.ler('qtradar.cupom', '') || '').slice(0, 60);
+let modelo = normalizarModelo(guardar.ler('qtradar.modelo24', MODELO_PADRAO));
+// O cupom global do painel anterior foi aposentado. Não migrar esse campo.
 
 // ---------- utilidades
-const chave = x => String(x.id);
+const chave = x => String(x.ref || x.id);
 const pos = n => typeof n === 'number' && n > 0;
 const linkOk = u => (typeof u === 'string' && /^https?:\/\/[^\s]+$/i.test(u)) ? u : '';
 const imgOk = u => (typeof u === 'string' && /^(https:\/\/|data:image\/)/i.test(u)) ? u : '';
@@ -243,7 +425,7 @@ const semAcento = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]
 const reaisTxt = c => 'R$ ' + Math.floor(c / 100) + ',' + String(c % 100).padStart(2, '0');
 const dataBR = d => d.slice(8, 10) + '/' + d.slice(5, 7) + '/' + d.slice(0, 4);
 const plural = (n, um, varios) => n + ' ' + (n === 1 ? um : varios);
-function nivel(x) { const c = objeto(x.confianca); return NIVEIS[c.nivel] ? c.nivel : 'provavel'; }
+function nivel(x) { const c = objeto(x.confianca); return Object.hasOwn(NIVEIS,c.nivel) ? c.nivel : 'suspeita'; }
 function motivos(x) { const m = objeto(x.confianca).motivos; return Array.isArray(m) ? m.filter(t => typeof t === 'string' && t.trim()).slice(0, 8) : []; }
 function recente(x) { const t = Date.parse(postados[chave(x)] || ''); return t > 0 && Date.now() - t < JANELA; }
 function quando(iso) {
@@ -279,8 +461,8 @@ function corpo(x, mod, cp) {
   }
   return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
-const mensagem = x => (corpo(x, modelo, cupom) + '\n\n' + AVISO).trim();
-const mensagens = lista => (lista.map(x => corpo(x, modelo, cupom)).filter(Boolean).join('\n\n') + '\n\n' + AVISO).trim();
+""" + revisao_web.LOGICA + revisao_web.INTERFACE + r"""
+
 
 // ---------- aviso rápido (toast) com ação opcional
 let toastTempo = 0;
@@ -333,8 +515,8 @@ function serie(x) {
   const v = pts.map(p => p.v), ant = v.slice(0, -1);
   // Com 8+ pontos o último é o de hoje: a mediana usa os dias anteriores, como no "costuma sair".
   const med = pts.length >= 7 ? mediana(pts.length >= 8 ? ant : v) : null;
-  const dias = Math.round((pts[pts.length - 1].t - pts[0].t) / DIA) + 1;
-  const menor = pts.length >= 7 && Number.isInteger(x.preco) && x.preco < Math.min(...ant);
+  const dias = pts.length;
+  const menor = pts.length >= 8 && Number.isInteger(x.preco) && x.preco < Math.min(...ant);
   return { pts, med, dias, min: Math.min(...v), menor };
 }
 function grafico(sr) {
@@ -364,7 +546,7 @@ function grafico(sr) {
 
 // ---------- cartão
 function card(x) {
-  const k = chave(x), nv = nivel(x), mt = motivos(x), link = linkOk(x.link), feito = postados[k];
+  const k = chave(x), nv = nivel(x), mt = motivos(x), link = dominio24(x.link,x.ml,false) ? x.link : '', feito = postados[k];
   const c = $('article', 'card' + (sel.has(k) ? ' sel' : '') + (feito ? ' postado' : '') + (nv === 'suspeita' ? ' suspeita' : ''));
   c.dataset.id = k;
   const f = $('div', 'foto'), img = imgOk(x.img);
@@ -374,7 +556,7 @@ function card(x) {
   selos.append($('span', 'selo s-' + tri.split(' ')[0], tri));
   if (x.nova === true) selos.append($('span', 'selo s-nova', 'Nova'));
   f.append(selos);
-  if (x.desconto_txt) f.append($('span', 'desc', '-' + x.desconto_txt));
+  if (x.queda_txt && pos(x.queda) && nv==='verificada') f.append($('span', 'desc', '−' + x.queda_txt));
   const mk = $('label', 'marcar'), cb = $('input');
   mk.title = 'Selecionar para copiar junto com outras'; cb.type = 'checkbox'; cb.className = 'sel-item'; cb.checked = sel.has(k);
   cb.setAttribute('aria-label', 'Selecionar ' + (x.nome || 'oferta'));
@@ -386,25 +568,32 @@ function card(x) {
   if (mt.length) { const ul = $('ul'); mt.slice(0, 2).forEach(m => ul.append($('li', null, m))); cf.append(ul); cf.title = mt.join('\n'); }
   b.append(cf);
   const nome = $('div', 'nome', x.nome); nome.title = String(x.nome || '');
-  b.append(nome, $('div', 'loja', String(x.loja || '') + (temas.length > 1 && x.tema ? ' · ' + x.tema : '')));
+  const selo = x.selo_loja === 'Oficial' && x.vendedor_txt ? '' : x.selo_loja;
+  const loja = [x.loja, selo, x.vendedor_txt, temas.length > 1 ? x.tema : ''].filter(Boolean).join(' · ');
+  b.append(nome, $('div', 'loja', loja));
   const p = $('div', 'preco', x.preco_txt); if (x.variantes) p.append($('small', null, 'a partir de')); b.append(p);
   const sr = serie(x), l = $('div', 'linha');
   if (x.queda_txt && pos(x.queda)) l.append($('span', 'tag queda', '▼ ' + x.queda_txt + ' vs ' + x.base_txt));
   else if (x.queda_txt) l.append($('span', 'tag', x.queda_txt + ' vs ' + x.base_txt));
-  if (sr && sr.menor) l.append($('span', 'tag menor', 'Menor preço em ' + sr.dias + ' dias'));
-  if (x.ganho_txt) l.append($('span', 'tag ganho', 'Você ganha ' + x.ganho_txt + (x.comissao_txt ? ' (' + x.comissao_txt + ')' : '')));
-  if (x.nota_txt) l.append($('span', 'tag', '⭐ ' + x.nota_txt));
+  if (sr && sr.menor) l.append($('span', 'tag menor', 'Mínima em ' + sr.dias + ' dias observados'));
+  if (x.ganho_txt) l.append($('span', 'tag ganho', 'Estimativa ' + x.ganho_txt + (x.comissao_txt ? ' (' + x.comissao_txt + ')' : '')));
+  if (x.nota_txt) l.append($('span', 'tag', 'Produto ⭐ ' + x.nota_txt));
   if (pos(x.vendas)) l.append($('span', 'tag', x.vendas.toLocaleString('pt-BR') + ' vendidos'));
   b.append(l);
   if (sr) b.append(grafico(sr));
   const a = $('div', 'acoes');
-  const cp = $('button', 'copiar', 'Copiar mensagem'); cp.type = 'button'; cp.disabled = !link;
-  cp.title = link ? 'Copia um texto pronto para você colar no WhatsApp, com o aviso de link de afiliado' : 'Sem link nesta demonstração';
-  cp.onclick = async () => {
-    if (!(await copiar(mensagem(x)))) return avisar('Não deu para copiar. Tente de novo.');
-    if (recente(x)) avisar('Mensagem copiada. Cole no WhatsApp.');
-    else avisar('Mensagem copiada. Cole no WhatsApp.', () => marcarPostado([k], true), 'Marcar como já postada');
-  };
+  const agora=Date.now(), conf=revisada24(x,agora), impedimento=impedimento24(x,agora);
+  const visto=x.visto?' · visto às '+String(x.visto).slice(11,16):'';
+  const estado=D.demo?'Exemplo sem link · dados fictícios': conf?conf.texto:
+    impedimento || ('Conferir carrinho e vendedor'+visto);
+  b.append($('div','status24 '+(D.demo?'pendente':conf?'liberada':impedimento?'bloqueada':'pendente'),estado));
+  const revisar=$('button','revisar24',D.demo?'Simular avaliação':conf?'Editar conferência':'Conferir oferta');
+  revisar.type='button'; revisar.disabled=!!impedimento && !D.demo;
+  revisar.onclick=()=>abrirRevisao24(x); a.append(revisar);
+  const cp=$('button','copiar','Copiar mensagem'); cp.type='button'; cp.disabled=!conf || recente(x);
+  cp.title=cp.disabled?'Confira a oferta antes de copiar. Itens já postados ficam bloqueados.':'Copiar para o WhatsApp';
+  cp.onclick=()=>copiarLista([x],'Confira o preço e o link novamente.');
+  cb.disabled=cp.disabled;
   a.append(cp);
   if (link) { const o = $('a', 'abrir', 'Abrir'); o.href = link; o.target = '_blank'; o.rel = 'noopener noreferrer'; a.append(o); }
   else { const o = $('button', 'abrir', 'Abrir'); o.type = 'button'; o.disabled = true; a.append(o); }
@@ -441,6 +630,8 @@ function desenhar() {
   }
   const r = el('resumo'); r.replaceChildren();
   if (ITENS.length) {
+    const liberadas=ITENS.filter(x=>revisada24(x) && !recente(x)).length;
+    r.append(liberadas+' prontas para copiar · ');
     r.append('Mostrando ' + lista.length + ' de ' + plural(ITENS.length, 'oferta', 'ofertas'));
     if (susp) { r.append(' · ' + plural(susp, 'suspeita oculta', 'suspeitas ocultas') + ' '); const bt = $('button', 'link-btn', 'mostrar'); bt.type = 'button'; bt.onclick = () => definirReais(false); r.append(bt); }
     if (jaPost) { r.append(' · ' + plural(jaPost, 'já postada oculta', 'já postadas ocultas') + ' '); const bt = $('button', 'link-btn', 'mostrar'); bt.type = 'button'; bt.onclick = () => definirOcultar(false); r.append(bt); }
@@ -456,6 +647,7 @@ function contadores() {
 }
 function atualizarSel() {
   for (const k of [...sel]) if (!ITENS.some(x => chave(x) === k)) sel.delete(k);
+  for (const x of ITENS) if (sel.has(chave(x)) && (!revisada24(x) || recente(x))) sel.delete(chave(x));
   const n = sel.size;
   el('selbar').hidden = !n; document.body.classList.toggle('com-sel', n > 0);
   el('sel-qtd').textContent = plural(n, 'selecionada', 'selecionadas');
@@ -472,13 +664,17 @@ function grupo(box, rot, opcoes, atual, escolher) {
     box.append(b);
   });
 }
-async function copiarLista(lista, vazio) {
-  const comLink = lista.filter(x => linkOk(x.link));
-  if (!comLink.length) return avisar(ITENS.some(x => linkOk(x.link)) ? vazio : 'Sem links nesta lista (demonstração).');
-  if (!(await copiar(mensagens(comLink)))) return avisar('Não deu para copiar. Tente de novo.');
-  const fora = lista.length - comLink.length;
-  avisar(plural(comLink.length, 'mensagem copiada', 'mensagens copiadas') + (fora ? ' (' + fora + ' sem link)' : '') + '. Cole no WhatsApp.',
-    () => marcarPostado(comLink.map(chave), true), 'Marcar como já postadas');
+async function copiarLista(lista, vazio, top=false) {
+  const agora=Date.now();
+  const obter=x=>revisada24(x,agora);
+  const aprovadas=lote24(lista,top,obter,recente);
+  if (!aprovadas.length || (!top && aprovadas.length!==lista.length)) {
+    desenhar(); return avisar(vazio);
+  }
+  const texto=aprovadas.map(x=>textoRevisado24(x,obter(x))).join('\n\n')+'\n\n'+AVISO;
+  if (!(await copiar(texto))) return avisar('Não deu para copiar. Tente de novo.');
+  avisar(plural(aprovadas.length,'mensagem copiada','mensagens copiadas')+'. Cole no WhatsApp.',
+    ()=>marcarPostado(aprovadas.map(chave),true),'Marcar como já postadas');
 }
 
 // ---------- modelo da mensagem
@@ -491,7 +687,7 @@ function previa() {
   el('m-faltou').hidden = temAviso(ta.value);
 }
 function abrirModal() {
-  const d = el('modal-mensagem'); el('modelo').value = modelo; el('cupom').value = cupom; previa();
+  const d = el('modal-mensagem'); el('modelo').value = modelo; el('cupom').value = ''; previa();
   if (typeof d.showModal === 'function') d.showModal(); else d.setAttribute('open', '');
   el('modelo').focus();
 }
@@ -503,14 +699,18 @@ function montarModal() {
     b.onclick = () => { const ta = el('modelo'); ta.setRangeText('{' + m + '}', ta.selectionStart, ta.selectionEnd, 'end'); ta.focus(); previa(); };
     box.append(b);
   });
-  el('modelo').oninput = previa; el('cupom').oninput = previa;
+  el('modelo').oninput = () => {el('modelo').setCustomValidity(''); previa();}; el('cupom').oninput = previa;
   el('btn-mensagem').onclick = abrirModal;
   el('m-fechar').onclick = fecharModal; el('m-cancelar').onclick = fecharModal;
-  el('m-padrao').onclick = () => { el('modelo').value = MODELO_PADRAO; previa(); };
+  el('m-padrao').onclick = () => { el('modelo').setCustomValidity(''); el('modelo').value = MODELO_PADRAO; previa(); };
   el('m-salvar').onclick = () => {
     const faltou = !temAviso(el('modelo').value);
-    modelo = normalizarModelo(el('modelo').value); cupom = el('cupom').value.trim().slice(0, 60);
-    const ok = guardar.gravar('qtradar.modelo', modelo) && guardar.gravar('qtradar.cupom', cupom);
+    if (/https?:\/\/|www\./i.test(el('modelo').value) || !['{nome}','{preco}','{link}','{cupom}'].every(k=>el('modelo').value.includes(k))) {
+      el('modelo').setCustomValidity('Use os marcadores de nome, preço, link e cupom. Remova URLs fixas.');
+      el('modelo').reportValidity(); return;
+    }
+    modelo = normalizarModelo(el('modelo').value);
+    const ok = guardar.gravar('qtradar.modelo24', modelo);
     fecharModal();
     avisar(!ok ? 'Modelo aplicado, mas este navegador não deixou salvar.' :
       faltou ? 'Modelo salvo. O aviso de link de afiliado voltou para o final.' : 'Modelo salvo.');
@@ -555,22 +755,22 @@ function iniciar() {
   el('ordem').onchange = e => { ordem = ORD[e.target.value] ? e.target.value : 'padrao'; salvarPrefs(); desenhar(); };
   el('ocultar-postados').checked = ocultar; el('ocultar-postados').onchange = e => definirOcultar(e.target.checked);
   el('so-reais').checked = soReais; el('so-reais').onchange = e => definirReais(e.target.checked);
-  el('copiar-top5').onclick = () => copiarLista(filtrados().filter(x => !recente(x) && nivel(x) !== 'suspeita' && linkOk(x.link)).slice(0, 5),
-    'Nada novo para copiar neste filtro.');
-  el('copiar-sel').onclick = () => copiarLista(ITENS.filter(x => sel.has(chave(x))).sort(ORD[ordem] || ORD.padrao), 'As selecionadas não têm link.');
+  el('copiar-top5').onclick=()=>copiarLista(filtrados(),'Confira primeiro uma oferta com queda verificada e link válido.',true);
+  el('copiar-sel').onclick=()=>copiarLista(ITENS.filter(x=>sel.has(chave(x))).sort(ORD[ordem] || ORD.padrao),
+    'Alguma oferta perdeu a validade. Confira a seleção novamente.');
   el('postar-sel').onclick = () => marcarPostado([...sel], true);
   el('limpar-sel').onclick = () => { sel.clear(); desenhar(); };
   montarModal();
   document.addEventListener('keydown', e => {
     const t = e.target.tagName;
-    if (e.key === '/' && !/^(INPUT|TEXTAREA|SELECT)$/.test(t) && !el('modal-mensagem').open) { e.preventDefault(); el('busca').focus(); }
+    if (!el('revisao24').open && e.key === '/' && !/^(INPUT|TEXTAREA|SELECT)$/.test(t) && !el('modal-mensagem').open) { e.preventDefault(); el('busca').focus(); }
   });
   window.addEventListener('storage', e => { if (e.key === 'qtradar.postados') { postados = lerPostados(); desenhar(); } });
   window.addEventListener('pagehide', salvarSessao);
-  if (D.recarregar > 0) {
+  if (D.recarregar > 0 && !D.demo) {
     const tentar = () => {
       const a = document.activeElement, digitando = a && (a.tagName === 'TEXTAREA' || (a.tagName === 'INPUT' && /^(search|text)$/.test(a.type)));
-      if (el('modal-mensagem').open || digitando || el('toast').classList.contains('on')) return setTimeout(tentar, 15000);
+      if (el('revisao24').open || el('modal-mensagem').open || digitando || el('toast').classList.contains('on')) return setTimeout(tentar, 15000);
       salvarSessao(); location.reload();
     };
     setTimeout(tentar, D.recarregar * 1000);
@@ -609,9 +809,13 @@ def ganhos_html(g):
     periodo = f'<span class="g-periodo">{_txt(g["periodo"])}</span>' if g.get("periodo") else ""
     def numero(k):
         return _txt(g.get(k)) if g.get(k) not in (None, "") else "—"
+    saldo = (f'<div class="g-total"><b>{numero("confirmado_txt")}</b><span>confirmadas</span></div>'
+             f'<div><b>{numero("pendente_txt")}</b><span>pendentes</span></div>'
+             if "confirmado_txt" in g and "pendente_txt" in g else
+             f'<div class="g-total"><b>{numero("total_txt")}</b><span>comissão estimada</span></div>')
     return (f'<section id="ganhos" class="ganhos" aria-label="Seus ganhos"><div>'
             f'<div class="g-cab"><h2>Seus ganhos</h2>{periodo}</div><div class="g-nums">'
-            f'<div class="g-total"><b>{numero("total_txt")}</b><span>comissão</span></div>'
+            f'{saldo}'
             f'<div><b>{numero("pedidos")}</b><span>pedidos</span></div>'
             f'<div><b>{numero("itens")}</b><span>itens vendidos</span></div></div></div>'
             f"{lista}{aviso}</section>")
@@ -625,8 +829,8 @@ MODAL_HTML = """<dialog id="modal-mensagem" aria-labelledby="m-titulo"><div clas
 <div id="marcadores" class="marcadores"></div>
 <textarea id="modelo" spellcheck="false" aria-label="Texto do modelo"></textarea>
 <p class="m-fixo">Sempre no final, mesmo se apagar: <b>__AVISO__</b> <span id="m-faltou" hidden>(vai voltar ao salvar)</span></p>
-<label class="campo">Cupom para todas as mensagens
-<input id="cupom" maxlength="60" autocomplete="off" placeholder="Ex.: QUERO10 (vazio = a linha do cupom some)"></label>
+<label class="campo">Cupom fictício só para esta prévia
+<input id="cupom" maxlength="60" autocomplete="off" placeholder="Na cópia, vale o cupom de cada oferta"></label>
 </div><div class="m-previa"><div class="m-rot">Prévia no WhatsApp · <span id="previa-de"></span></div>
 <div class="bolha"><pre id="previa"></pre></div></div></div>
 <div class="m-acoes"><button type="button" class="btn esq" id="m-padrao">Restaurar padrão</button>
@@ -641,7 +845,7 @@ def pagina(dados):
     prior = sum(1 for i in itens if i["triagem"] == "Priorizar")
     suspeitas = sum(1 for i in itens if isinstance(i.get("confianca"), dict)
                     and i["confianca"].get("nivel") == "suspeita")
-    numeros = [(str(len(itens)), "ofertas para revisar", ""), (str(prior), "com queda real de preço", ""),
+    numeros = [(str(len(itens)), "ofertas para revisar", ""), (str(prior), "quedas verificadas", ""),
                (max(i["ganho_txt"] for i in itens if i["ganho"] == max(ganhos_validos))
                 if ganhos_validos else "—", "maior comissão estimada", ""),
                (str(dados["descartados"]), "descartadas pelos filtros", ""),
@@ -653,7 +857,11 @@ def pagina(dados):
         return f'<div class="{classe}"><b{ids[0]}>{escape(valor)}</b><span{ids[1]}>{escape(rotulo)}</span></div>'
     num_html = "".join(tile(*n) for n in numeros)
     avisos = ""
-    if dados["parcial"] or (not itens and dados["motivos"]):
+    if itens and not dados["demo"]:
+        avisos = ('<div class="status24 pendente" style="margin-bottom:14px">'
+                  'Abra a loja e use “Conferir oferta” para registrar preço e link. A consulta vale 30 min. '
+                  'O Top 5 exige queda verificada e conferência válida. Nenhum envio é automático.</div>')
+    if dados["parcial"] or (not any(i.get("atual", True) for i in itens) and dados["motivos"]):
         motivo_txt = "".join(f"<li>{escape(k)}{f' ({n}x)' if n > 1 else ''}</li>" for k, n in dados["motivos"])
         avisos += ('<div class="aviso"><h2>' + ("Busca incompleta" if itens else "Nenhuma oferta encontrada")
                    + "</h2>O que aconteceu:<ul>" + motivo_txt + "</ul></div>")
@@ -661,8 +869,8 @@ def pagina(dados):
         linhas = "".join(f'<li><span class="{"ok" if ok else "erro"}">{"OK" if ok else "ERRO"}</span> '
                          f"{escape(n)}: {escape(d)}</li>" for n, ok, d in dados["diagnostico"])
         avisos += ('<div class="aviso"><h2>Teste da conexão com a Shopee</h2>'
-                   "Se tudo deu ERRO com código 10000, a Shopee está instável ou a sua liberação da API "
-                   "ainda não terminou. Tente em alguns minutos e confira no painel de afiliados > Open API "
+                   "O erro 10000 não confirma as credenciais nem identifica a causa. Confira no painel de afiliados "
+                   "em Open API "
                    "se o app está ativo.<ul>" + linhas + "</ul></div>")
     plataforma = dados["plataforma"]
     if plataforma == "Shopee":
@@ -678,7 +886,7 @@ def pagina(dados):
     quando = (f'<div class="quando" title="{escape(consulta)}">{escape(str(dados["atualizado"]))}</div>'
               if dados.get("atualizado") else f'<div class="quando">{escape(consulta)}</div>')
     js_dados = {"itens": itens, "plataforma": plataforma, "demo": bool(dados["demo"]), "aviso": AVISO,
-                "recarregar": 60 if dados["intervalo"] else 0}
+                "recarregar": 60 if dados["intervalo"] or dados.get('reler') else 0}
     return f"""<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light">
 <title>QT Radar | {escape(str(titulo))}</title><style>{PAINEL_CSS}{cores}</style></head><body>
@@ -694,21 +902,22 @@ def pagina(dados):
 <select id="ordem" aria-label="Ordenar"><option value="padrao">Ordem sugerida</option><option value="novas">Novas primeiro</option>
 <option value="queda">Maior queda</option><option value="ganho">Maior comissão</option><option value="desconto">Maior desconto</option>
 <option value="preco">Menor preço</option><option value="vendas">Mais vendidos</option></select>
-<label class="alternar" title="Esconde as ofertas marcadas como suspeitas (desconto que não se confirma)"><input id="so-reais" type="checkbox" checked> Só ofertas reais</label>
+<label class="alternar" title="Esconde as ofertas marcadas como suspeitas (desconto que não se confirma)"><input id="so-reais" type="checkbox" checked> Ocultar suspeitas</label>
 <label class="alternar" title="Esconde o que você marcou como já postado nos últimos 7 dias"><input id="ocultar-postados" type="checkbox" checked> Ocultar já postados (7 dias)</label>
-<button type="button" id="copiar-top5" class="btn primario" title="Copia as 5 primeiras da ordem atual que você ainda não postou (sem as suspeitas)">Copiar top 5</button></div></div>
+<button type="button" id="copiar-top5" class="btn primario" title="Até cinco quedas verificadas com revisão vigente, por economia real">Copiar top 5</button></div></div>
 <p id="resumo" class="resumo" aria-live="polite"></p>
 <section id="grade" class="grade"></section>
-<footer>O QT Radar só mostra ofertas: nada é postado sozinho. Você copia a mensagem e decide onde colar.
+<footer>Você decide onde divulgar. No Radar nada é postado sozinho.
 {escape(nota_link)} Antes de divulgar, confira o preço final com frete e cupom no carrinho.
 A mensagem copiada sempre termina com o aviso de link de afiliado. "Priorizar" exige 7 dias de histórico
-(queda de {escape(str(dados["queda_min"]))}% ou mais sobre a mediana). "Já postei", o modelo da mensagem e o cupom
-ficam salvos só neste navegador.</footer></main>
+(queda de pelo menos {escape(str(max(10, dados["queda_min"])))}% sobre a mediana). Confira cada anúncio e o link.
+A consulta vale 30 min e a conferência até 15 min nesta aba. “Top 5” exige queda verificada e conferência.</footer></main>
 <div id="selbar" class="selbar" role="region" aria-label="Ofertas selecionadas" hidden><b id="sel-qtd">0 selecionadas</b>
 <button type="button" id="copiar-sel" class="btn primario">Copiar selecionadas</button>
 <button type="button" id="postar-sel" class="btn" title="Marcar as selecionadas como já postadas">✓ Já postei</button>
 <button type="button" id="limpar-sel" class="btn">Limpar</button></div>
 <div id="toast" class="toast" role="status" aria-live="polite"><span id="toast-txt"></span><button type="button" id="toast-acao" hidden></button></div>
+{revisao_web.FORMULARIO}
 {MODAL_HTML.replace("__AVISO__", escape(AVISO))}
 <script type="application/json" id="dados">{json_html(js_dados)}</script>
 <script>{PAINEL_JS}</script></body></html>"""
